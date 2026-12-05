@@ -216,6 +216,9 @@ def train(
         print("[adana-slq] acc_steps < 2: no split-half noise statistics (mu = 1, water-filling falls back to global)")
     if hasattr(opt, "log_dir") and opt.log_dir is None and distributed_backend.is_master_process():
         opt.log_dir = Path(exp_dir)
+    probe = getattr(opt, "slq_probe", None)          # --slq_probe: adana-slq's kernel measured beside opt (src/optim/slq_probe.py)
+    if probe is not None and probe.log_dir is None and distributed_backend.is_master_process():
+        probe.log_dir = Path(exp_dir)
 
     profiler = _StepProfiler(exp_dir, distributed_backend.is_master_process())
     deadline = float(__import__("os").environ.get("ADANA_DEADLINE", "0") or 0)
@@ -355,6 +358,13 @@ def train(
                       f"lam_max={lr_['lam_max']:.3g} T_eff={opt.teff:.1f} N={opt.N:.4g} S={opt.S:.4g} "
                       f"mu={opt.mu:.3g} ratio={min(opt.S / max(opt.N, 1e-12), opt.cap):.3g} ({lr_['seconds']:.1f}s)")
 
+        # the probe refreshes where adana-slq does (before clipping, on v from steps < t) and takes the clipped gradient into its v
+        # where adana-slq's step() would (after clipping, before the update); it changes no parameter, gradient or RNG state
+        if probe is not None and probe.needs_refresh():
+            probe.refresh(distributed_backend.get_raw_model(not_compiled_model), x, y)
+            if distributed_backend.is_master_process():
+                print(probe.refresh_message())
+
         if cfg.grad_clip != 0.0:
             raw_model = distributed_backend.get_raw_model(model)
             grad_norm = distributed_backend.clip_grad_norm_(
@@ -363,6 +373,9 @@ def train(
             # Convert DTensor to float immediately; calling .item() on a DTensor
             # inside a rank-0-only block would deadlock FSDP (implicit collective).
             grad_norms.append(grad_norm.item())
+
+        if probe is not None:
+            probe.observe()
 
         if cfg.opt == "sf-sgd" or cfg.opt == "sf-adamw":
             opt.train()

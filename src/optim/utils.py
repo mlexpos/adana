@@ -369,6 +369,8 @@ def save_checkpoint(model, opt, scheduler, itr, ckpt_dir: Path, distributed_back
             "scheduler": scheduler.state_dict() if scheduler is not None else None,
             "itr": itr,
         }
+        if getattr(opt, "slq_probe", None) is not None:   # --slq_probe (DDP / single only): its log-time v and estimator state
+            checkpoint["slq_probe"] = opt.slq_probe.state_dict()
         torch.save(checkpoint, ckpt_dir / "main.pt")
 
     # NOTE: rsync is NOT done here. The caller (base.py) must call
@@ -429,6 +431,11 @@ def load_checkpoint(model, opt, scheduler, ckpt_path, device, distributed_backen
             ckpt = torch.load(ckpt_path, map_location='cpu', weights_only=False)
         model.load_state_dict(ckpt["model"])
         opt.load_state_dict(ckpt["optimizer"])
+        if getattr(opt, "slq_probe", None) is not None:
+            if "slq_probe" in ckpt:
+                opt.slq_probe.load_state_dict(ckpt["slq_probe"])
+            else:
+                print("[slq-probe] checkpoint has no probe state: the probe restarts at t = 0")
         if scheduler is not None:
             scheduler.load_state_dict(ckpt["scheduler"])
         itr = ckpt["itr"]
@@ -704,5 +711,9 @@ def log_optimizer_schedules(optimizer, optimizer_name):
         if b is not None:
             logs["momentum/beta1"] = float(b[0])
             logs["momentum/memory_steps"] = 1.0 / max(1.0 - float(b[0]), 1e-12)
+
+    probe = getattr(optimizer, "slq_probe", None)    # --slq_probe: the kernel measured beside the optimizer, under probe/
+    if probe is not None:
+        logs.update({f"probe/{k}": v for k, v in probe.diagnostics().items()})
 
     return logs

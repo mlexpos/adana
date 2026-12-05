@@ -18,6 +18,7 @@ from optim.adafactor import Adafactor
 from optim.ademamix import AdEMAMix
 from optim.adopt import ADOPT
 from optim.base import train
+from optim.slq_probe import SLQProbe
 from optim.lamb import Lamb
 from optim.lion import Lion
 from optim.mars import MARS
@@ -77,22 +78,26 @@ def get_args():
     return final_args, parser
 
 
+def slq_kwargs(args):
+    """Budget / estimator options shared by the SLQ optimizers (adana-slq, soap-dana-slq, the hybrids) and the SLQ probe."""
+    return dict(
+        s=args.slq_s, kprime=args.slq_kprime, cap=args.slq_cap, alloc=args.slq_alloc,
+        m_max=args.slq_m, probes=args.slq_probes, slq_batch=args.slq_batch, slq_eps=args.slq_eps,
+        refresh_ratio=args.slq_refresh_ratio,
+        max_gap=(args.slq_max_gap if args.slq_max_gap > 0 else max(50, args.iterations // 8)),
+        first_refresh=args.slq_first_refresh, aitken=args.slq_aitken,
+        gn_chunk=args.slq_chunk, gn_cache=not args.slq_no_cache, type_frac=args.slq_type_frac,
+        reject_gap=args.slq_reject_gap, depth_ratio=args.slq_depth_ratio,
+        teff=args.slq_teff, gn_mode=args.slq_gn, batch_seqs=args.batch_size * args.acc_steps * getattr(args, "world_size", 1),
+        slq_tf32=args.slq_tf32, fp32_floor=args.slq_fp32_floor, refresh_sched=args.slq_refresh_sched,
+        aitken_strict=args.slq_aitken_strict,
+    )
+
+
 def build_optimizer(args, model, group_specs):
     """Build optimizer from args using a registry pattern."""
     def slq_kw():
-        """Budget / estimator options shared by the SLQ optimizers (adana-slq, soap-dana-slq)."""
-        return dict(
-            s=args.slq_s, kprime=args.slq_kprime, cap=args.slq_cap, alloc=args.slq_alloc,
-            m_max=args.slq_m, probes=args.slq_probes, slq_batch=args.slq_batch, slq_eps=args.slq_eps,
-            refresh_ratio=args.slq_refresh_ratio,
-            max_gap=(args.slq_max_gap if args.slq_max_gap > 0 else max(50, args.iterations // 8)),
-            first_refresh=args.slq_first_refresh, aitken=args.slq_aitken,
-            gn_chunk=args.slq_chunk, gn_cache=not args.slq_no_cache, type_frac=args.slq_type_frac,
-            reject_gap=args.slq_reject_gap, depth_ratio=args.slq_depth_ratio,
-            teff=args.slq_teff, gn_mode=args.slq_gn, batch_seqs=args.batch_size * args.acc_steps * getattr(args, "world_size", 1),
-            slq_tf32=args.slq_tf32, fp32_floor=args.slq_fp32_floor, refresh_sched=args.slq_refresh_sched,
-            aitken_strict=args.slq_aitken_strict,
-        )
+        return slq_kwargs(args)
 
     def _adamw():
         device_type = "cuda" if "cuda" in args.device else "cpu"
@@ -460,6 +465,15 @@ def main(args, parser):
     opt = build_optimizer(args, model, group_specs)
     if shadow_model is not None and hasattr(opt, "refresh"):
         opt.shadow_model = shadow_model
+    if args.slq_probe:
+        # the SLQ stability kernel of adana-slq / the hybrid measured beside an optimizer that does not use it (src/optim/slq_probe.py)
+        if hasattr(opt, "refresh"):
+            raise ValueError(f"--slq_probe: {args.opt} measures its own SLQ kernel")
+        if shadow_model is not None:
+            raise ValueError("--slq_probe is not supported under FSDP")
+        if not args.slq_probe_g0 > 0:
+            raise ValueError("--slq_probe needs --slq_probe_g0 > 0 (the kernel's peak rate gamma0)")
+        opt.slq_probe = SLQProbe(group_specs, gamma0=args.slq_probe_g0, **slq_kwargs(args))
     if distributed_backend.is_master_process():
         print(f"\nOptimizer:\n{opt}")
 

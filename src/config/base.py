@@ -294,6 +294,11 @@ def parse_args(base_parser, args, namespace):
                              "--slq_refresh_ratio, e.g. '2@128,1.189@2048,1.414'")
     parser.add_argument("--slq_aitken_strict", default=False, action="store_true",
                         help="Aitken-extrapolate N only over a clearly geometric tail of the Gauss estimates")
+    parser.add_argument("--slq_probe", default=False, action="store_true",
+                        help="measure adana-slq's SLQ stability kernel beside an optimizer that does not use it (log-time v of its "
+                             "own, H_z = r GN r, the --slq_* estimator flags); the update is unchanged (src/optim/slq_probe.py)")
+    parser.add_argument("--slq_probe_g0", default=0.0, type=float,
+                        help="--slq_probe: the kernel's peak rate gamma0 (the hybrid's: d-muon's rate / 64)")
     parser.add_argument("--slq_polar_floor", default=2e-3, type=float,
                         help="muon-dana-slq: singular-value floor / |G|_F in the polar derivative of the SLQ operator")
     # hybrid-slq: SLQ-ADana with d-muon's step as the plain term of the hidden matrices (src/optim/hybrid_slq.py)
