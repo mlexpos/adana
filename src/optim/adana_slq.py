@@ -92,10 +92,13 @@ class ADanaSLQ(ADana):
                  slq_eps=0.03, refresh_ratio=2.0, max_gap=100, teff="auto", batch_seqs=1, log_dir=None, seed=0,
                  gn_mode="jvp", first_refresh=4, aitken=None, gn_chunk=2, gn_cache=True,
                  type_frac=None, reject_gap=None, depth_ratio=0.6, slq_tf32=False, fp32_floor=0.0, refresh_sched=None,
-                 aitken_strict=False):
+                 aitken_strict=False, delta_const=0.0):
         super().__init__(params, lr=lr, delta=delta, kappa=1.0, epsilon=epsilon, weight_decay=weight_decay,
                          clipsnr=clipsnr, wd_decaying=wd_decaying, wd_ts=wd_ts, gamma_3_factor=1.0, use_foreach=False)
         self.s, self.kprime, self.cap, self.alloc = float(s), float(kprime), float(cap), alloc
+        # delta_const > 0: ADana's rate held at Delta = delta_const for both moments, the gain 1/Delta and the kernel K(Delta)
+        # (an EMA of fixed window 1/delta_const, e.g. 0.01 = 'beta 0.99'); 0 = log time, Delta_t = delta / (delta + t)
+        self.delta_const = float(delta_const)
         self.m_max, self.probes, self.slq_batch, self.slq_eps = int(m_max), int(probes), int(slq_batch), float(slq_eps)
         self.refresh_ratio, self.max_gap = float(refresh_ratio), int(max_gap)
         self.teff_mode = teff
@@ -148,6 +151,10 @@ class ADanaSLQ(ADana):
         self.n_split = 0; self.spent = 0.0
         self.n_refresh = 0; self.refresh_seconds = 0.0; self.last_refresh = {}
         self.history = []
+
+    def _D(self, t):
+        """ADana's rate at step t: delta / (delta + t) (log time), or the constant delta_const when it is set."""
+        return self.delta_const if self.delta_const > 0 else self.delta / (self.delta + t)
 
     def _setup_blocks(self, bnames):
         """Per-block bookkeeping for the budget.  A block is one parameter tensor here; subclasses may split a tensor
@@ -355,7 +362,7 @@ class ADanaSLQ(ADana):
         self.floor_ratio = float("nan")
         lam_prev = self.last_refresh.get("lam_max", float("nan"))
         if self.slq_tf32 and self.fp32_floor > 0 and math.isfinite(lam_prev) and lam_prev > 0:
-            theta = self.delta / (self.delta + self._next_after(self.t) + 1) / (self.lr * getattr(self, "g0_mult", 1.0))
+            theta = self._D(self._next_after(self.t) + 1) / (self.lr * getattr(self, "g0_mult", 1.0))
             self.floor_ratio = theta / (2.0 ** -11 * lam_prev)
         self.tf32_now = self.slq_tf32 and not self.floor_ratio < self.fp32_floor
         prev = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
@@ -406,8 +413,8 @@ class ADanaSLQ(ADana):
             op = GaussNewtonOperator(op_model, names, pl, xb, yb, r=self._slq_r(), mode=self.gn_mode,
                                      chunk=self.gn_chunk, cache=self.gn_cache)
             vecs = pl
-        D_now = self.delta / (self.delta + self.t + 1)
-        D_next = self.delta / (self.delta + self._next_after(self.t) + 1)
+        D_now = self._D(self.t + 1)
+        D_next = self._D(self._next_after(self.t) + 1)
         if shadow is not None and os.environ.get("ADANA_SLQ_COMPARE") == "1":
             # diagnostic: the replicated recurrence on the same weights, curvature batch and probe, before the sharded one
             g_state = self.gen.get_state()
@@ -472,7 +479,7 @@ class ADanaSLQ(ADana):
                                  teff_raw=te_new, seconds=dt, tf32=float(self.tf32_now), floor_ratio=self.floor_ratio,
                                  peak_gib=float("nan"))            # set by refresh() once the refresh has finished
         self.next_refresh = self._next_after(self.t)
-        self._compute_ratio(self.delta / (self.delta + self.t + 1))
+        self._compute_ratio(self._D(self.t + 1))
         if self.q is not None:
             self._save_diag()
 
@@ -571,7 +578,7 @@ class ADanaSLQ(ADana):
             with torch.enable_grad():
                 loss = closure()
         self.t += 1
-        D = self.delta / (self.delta + self.t)
+        D = self._D(self.t)
         self._compute_ratio(D)
         A_by_param = {id(p): self.A[i] for i, p in enumerate(self.plist)}
         for group in self.param_groups:
@@ -595,7 +602,7 @@ class ADanaSLQ(ADana):
                 pl_, gl, ml, vl = local(p), local(p.grad), local(state["m"]), local(state["v"])
                 fn = self._get_compiled_fn(pl_.shape)
                 _, _, mz2 = fn(pl_, gl, ml, vl,
-                               torch.tensor(self.delta / (self.delta + step), device=dev, dtype=torch.float32),
+                               torch.tensor(self._D(step), device=dev, dtype=torch.float32),
                                torch.tensor(g2, device=dev, dtype=torch.float32),
                                torch.tensor(A_by_param[id(p)], device=dev, dtype=torch.float32),
                                torch.tensor(schedule_factor, device=dev, dtype=torch.float32),

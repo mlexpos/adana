@@ -52,10 +52,10 @@ class SLQProbe(ADanaSLQ):
                 st["step"] = 0
                 st["v"] = torch.zeros_like(p)
             st["step"] += 1
-            Dm = self.delta / (self.delta + st["step"])
+            Dm = self._D(st["step"])
             g = local(p.grad)                          # this rank's shard under FSDP2 (the whole tensor otherwise)
             local(st["v"]).mul_(1 - Dm).addcmul_(g, g, value=Dm)
-        self._compute_ratio(self.delta / (self.delta + self.t))
+        self._compute_ratio(self._D(self.t))
 
     def step(self, closure=None):
         raise RuntimeError("SLQProbe is a measurement; call observe(), not step()")

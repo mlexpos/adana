@@ -276,6 +276,9 @@ def parse_args(base_parser, args, namespace):
                              "waterfill_v2, which takes N and N_T at the Gauss upper bound)")
     parser.add_argument("--slq_no_aitken", default=False, action="store_true",
                         help="disable the Aitken correction")
+    parser.add_argument("--slq_delta_const", default=0.0, type=float,
+                        help="hold ADana's rate at this constant Delta (both moments, the gain 1/Delta, the kernel K(Delta)); "
+                             "0.01 = an EMA with beta 0.99.  0 (default): log time, Delta_t = delta / (delta + t)")
     parser.add_argument("--slq_teff", default="auto", type=str, help="'auto' or a fixed T_eff (tokens per sequence)")
     parser.add_argument("--slq_gn", default="jvp", choices=["jvp", "jvpt", "fd"],
                         help="Gauss-Newton products: exact forward-mode AD (math SDPA), forward-mode AD with the fused Triton "

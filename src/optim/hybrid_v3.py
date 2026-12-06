@@ -102,7 +102,7 @@ class HybridV3(HybridSLQ):
             finally:
                 torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = prev
         self.gA = self.gB = None
-        self._compute_ratio(self.delta / (self.delta + self.t + 1))
+        self._compute_ratio(self._D(self.t + 1))
         if self.meas.get("t") == self.t and self.history:
             # the SLQ refresh saved its record before the excess form existed: replace it with one that carries the v3 measurement,
             # the kernel and the ratio after it (slq_diag.npz: one row per refresh)
@@ -137,7 +137,7 @@ class HybridV3(HybridSLQ):
             for a_, b_ in zip(out, op2(v)):
                 a_.add_(b_).mul_(0.5)
             return out
-        D = self.delta / (self.delta + self.t + 1); g0 = self.lr * self.g0_mult
+        D = self._D(self.t + 1); g0 = self.lr * self.g0_mult
         dz = self.mdamp * D / g0
         teff = max(self.teff, 1.0); neff = 0.5 * self.batch_seqs * teff
         d2 = float(_dot([a_ - b_ for a_, b_ in zip(zA, zB)], [a_ - b_ for a_, b_ in zip(zA, zB)]))

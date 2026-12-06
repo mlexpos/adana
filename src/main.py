@@ -90,7 +90,7 @@ def slq_kwargs(args):
         reject_gap=args.slq_reject_gap, depth_ratio=args.slq_depth_ratio,
         teff=args.slq_teff, gn_mode=args.slq_gn, batch_seqs=args.batch_size * args.acc_steps * getattr(args, "world_size", 1),
         slq_tf32=args.slq_tf32, fp32_floor=args.slq_fp32_floor, refresh_sched=args.slq_refresh_sched,
-        aitken_strict=args.slq_aitken_strict,
+        aitken_strict=args.slq_aitken_strict, delta_const=args.slq_delta_const,
     )
 
 
@@ -98,6 +98,8 @@ def build_optimizer(args, model, group_specs):
     """Build optimizer from args using a registry pattern."""
     def slq_kw():
         return slq_kwargs(args)
+    if args.slq_delta_const > 0 and args.opt in ("muon-dana-slq", "muon-dana-f2g", "soap-dana-slq"):
+        raise ValueError(f"--slq_delta_const: {args.opt} computes its own log-time rate (supported: adana-slq, hybrid-slq, hybrid-v3)")
 
     def _adamw():
         device_type = "cuda" if "cuda" in args.device else "cpu"
