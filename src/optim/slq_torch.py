@@ -284,7 +284,8 @@ def fsum(th, w, g, D):
 
 # ------------------------------------------------------------------ Lanczos driver
 @torch.no_grad()
-def slq(op, like, m_max=128, probes=1, chunk=8, eps=0.03, g=1.0, D_check=None, generator=None, splits=None, aitken_strict=False):
+def slq(op, like, m_max=128, probes=1, chunk=8, eps=0.03, g=1.0, D_check=None, generator=None, splits=None, aitken_strict=False,
+        abs_gap=False):
     """Run `probes` Lanczos recurrences (no reorthogonalization; Gauss quadrature of a smooth f is robust to it) of up to
     m_max steps on `op` (list-of-tensors -> list-of-tensors, symmetric PSD).  Stops a probe early when the Gauss / Gauss-
     Radau bracket on N(D) for every D in D_check is within relative eps.  For f(x) = g x / (g x + D) the Gauss rule is an
@@ -339,7 +340,9 @@ def slq(op, like, m_max=128, probes=1, chunk=8, eps=0.03, g=1.0, D_check=None, g
                 thR, wR = radau_lower(al[:m], be[:m], zn)
                 gap = max((a_ - fsum(thR, wR, g, D)) / max(a_, 1e-30) for a_, D in zip(NG, D_check))
                 conv = len(hist) >= 2 and max(abs(a_ - b_) / max(a_, 1e-30) for a_, b_ in zip(NG, hist[-2][1])) < eps
-                if gap < eps or conv:
+                # abs_gap: an inverted bracket (Radau above Gauss: lost orthogonality on a very ill-conditioned operator) does not
+                # count as converged; only a bracket closed to within eps does
+                if (abs(gap) < eps if abs_gap else gap < eps) or conv:
                     m_used = m
                     converged = True
                     break

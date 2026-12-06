@@ -418,7 +418,8 @@ class ADanaSLQ(ADana):
             del op_r
             self.gen.set_state(g_state)
         res = slq(op, vecs, m_max=self.m_max, probes=self.probes, eps=self.slq_eps, g=self.lr,
-                  D_check=[D_now, D_next], generator=self.gen, splits=self._slq_splits(), aitken_strict=self.aitken_strict)
+                  D_check=[D_now, D_next], generator=self.gen, splits=self._slq_splits(), aitken_strict=self.aitken_strict,
+                  abs_gap=getattr(self, "abs_gap", False))
         if shadow is not None and os.environ.get("ADANA_SLQ_COMPARE") == "1" and (not dist.is_initialized() or dist.get_rank() == 0):
             gq = self.lr * getattr(self, "g0_mult", 1.0)
             Nq = lambda rr: float(np.sum(rr["weights"].reshape(-1) * gq * np.maximum(rr["nodes"].reshape(-1), 0)
@@ -438,8 +439,9 @@ class ADanaSLQ(ADana):
         corr = float(np.mean(res["aitken"])) if self.aitken else 1.0
         # reject_gap < 0 (waterfill_v2): always adopt the fresh quadrature.  Rejecting a non-converged refresh replaces a
         # certified bound on the current operator by the previous quadrature, which bounds nothing at the new point.
+        gaps = np.abs(res["gap"]) if getattr(self, "abs_gap", False) else res["gap"]
         accepted = (self.reject_gap < 0 or bool(np.all(res["converged"]))
-                    or float(np.nanmax(res["gap"])) <= self.reject_gap)
+                    or float(np.nanmax(gaps)) <= self.reject_gap)
         if accepted:
             self.q = dict(nodes=nodes, w=w * corr, wT=wT * corr, trF=float(np.sum(w * np.maximum(nodes, 0.0))),
                           lam_max=res["lam_max"])

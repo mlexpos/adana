@@ -33,7 +33,11 @@ class SLQProbe(ADanaSLQ):
         super().__init__(groups, lr=gamma0, weight_decay=0.0, **slq_kwargs)
         # Under FSDP2 the parameters are sharded DTensors: v is created sharded like them, observe() updates the local shards, and the
         # refresh runs on the trainer's shadow model (main.py sets probe.shadow_model), exactly as adana-slq's does.
-        self.split_stats = False                       # the trainer skips the split-half gradient copy
+        self.split_stats = False
+        # Lanczos stops only on a bracket closed in absolute value: on AdamW trajectories at 36 heads the Gauss / Radau bracket
+        # inverts early in training (negative gaps -1 to -2), which the signed test accepts after 8-16 steps.  adana-slq and the
+        # hybrids keep the signed test.
+        self.abs_gap = True                       # the trainer skips the split-half gradient copy
 
     @torch.no_grad()
     def observe(self):
