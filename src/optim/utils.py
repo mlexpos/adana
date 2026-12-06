@@ -335,17 +335,25 @@ def save_checkpoint(model, opt, scheduler, itr, ckpt_dir: Path, distributed_back
         # estimator: step count, refresh schedule, quadrature, history, probe generator) is the same on every rank and goes
         # into meta.pt below
         has_extra = hasattr(opt, "extra_state_dict")
+        probe = getattr(opt, "slq_probe", None)     # --slq_probe: its sharded v through DCP, its estimator state in meta.pt
         if has_extra:
             opt._extra_elsewhere = True
+        if probe is not None:
+            probe._extra_elsewhere = True
         try:
             model_sd = get_model_state_dict(model)
             opt_sd = get_optimizer_state_dict(model, opt)
+            probe_sd = get_optimizer_state_dict(model, probe) if probe is not None else None
         finally:
             opt.__dict__.pop("_extra_elsewhere", None)
+            if probe is not None:
+                probe.__dict__.pop("_extra_elsewhere", None)
         state_dict = {
             "model": model_sd,
             "optimizer": opt_sd,
         }
+        if probe_sd is not None:
+            state_dict["slq_probe"] = probe_sd
         dcp.save(state_dict, checkpoint_id=str(ckpt_dir / "sharded"))
 
         # Save scheduler and iteration on rank 0 only (small, not sharded)
@@ -357,6 +365,8 @@ def save_checkpoint(model, opt, scheduler, itr, ckpt_dir: Path, distributed_back
             }
             if has_extra:
                 meta["opt_extra"] = opt.extra_state_dict()
+            if probe is not None:
+                meta["probe_extra"] = probe.extra_state_dict()
             torch.save(meta, ckpt_dir / "meta.pt")
     else:
         # DDP / single: standard full state dict save
@@ -369,7 +379,7 @@ def save_checkpoint(model, opt, scheduler, itr, ckpt_dir: Path, distributed_back
             "scheduler": scheduler.state_dict() if scheduler is not None else None,
             "itr": itr,
         }
-        if getattr(opt, "slq_probe", None) is not None:   # --slq_probe (DDP / single only): its log-time v and estimator state
+        if getattr(opt, "slq_probe", None) is not None:   # --slq_probe: its log-time v and estimator state
             checkpoint["slq_probe"] = opt.slq_probe.state_dict()
         torch.save(checkpoint, ckpt_dir / "main.pt")
 
@@ -393,8 +403,11 @@ def load_checkpoint(model, opt, scheduler, ckpt_path, device, distributed_backen
         # (_prime_optimizer_state); for adana-slq that step also advances the estimator, which load_extra_state_dict below
         # overwrites with the saved one.
         has_extra = hasattr(opt, "extra_state_dict")
+        probe = getattr(opt, "slq_probe", None)
         if has_extra:
             opt._extra_elsewhere = True
+        if probe is not None:
+            probe._extra_elsewhere = True
         try:
             _prime_optimizer_state(opt)
             model_sd = get_model_state_dict(model)
@@ -403,12 +416,27 @@ def load_checkpoint(model, opt, scheduler, ckpt_path, device, distributed_backen
                 "model": model_sd,
                 "optimizer": opt_sd,
             }
+            if probe is not None:
+                meta_keys = None
+                try:
+                    meta_keys = dcp.FileSystemReader(str(ckpt_dir / "sharded")).read_metadata().state_dict_metadata
+                except Exception:
+                    pass
+                if meta_keys is None or any(k.startswith("slq_probe") for k in meta_keys):
+                    probe.prime_state()
+                    state_dict["slq_probe"] = get_optimizer_state_dict(model, probe)
+                else:
+                    print("[slq-probe] sharded checkpoint has no probe state: the probe restarts at t = 0")
             dcp.load(state_dict, checkpoint_id=str(ckpt_dir / "sharded"))
 
             set_model_state_dict(model, state_dict["model"])
             set_optimizer_state_dict(model, opt, state_dict["optimizer"])
+            if "slq_probe" in state_dict:
+                set_optimizer_state_dict(model, probe, state_dict["slq_probe"])
         finally:
             opt.__dict__.pop("_extra_elsewhere", None)
+            if probe is not None:
+                probe.__dict__.pop("_extra_elsewhere", None)
 
         # Load scheduler and iteration from meta (saved by rank 0)
         try:
@@ -419,6 +447,8 @@ def load_checkpoint(model, opt, scheduler, ckpt_path, device, distributed_backen
             scheduler.load_state_dict(meta["scheduler"])
         if has_extra:
             opt.load_extra_state_dict(meta.get("opt_extra", {}))
+        if probe is not None and "probe_extra" in meta:
+            probe.load_extra_state_dict(meta["probe_extra"])
         return meta["itr"]
     else:
         # DDP / single: standard full state dict load

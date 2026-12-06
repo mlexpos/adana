@@ -19,7 +19,7 @@ s = 1, cap = 1 and recompute r = min{1, s_b B T_eff / N(Delta)} offline for any 
 import torch
 
 from .adana_slq import ADanaSLQ
-from .dtensor_utils import is_dtensor
+from .dtensor_utils import local
 
 
 class SLQProbe(ADanaSLQ):
@@ -31,8 +31,8 @@ class SLQProbe(ADanaSLQ):
         # the ratio is a diagnostic (s = 1, cap 1, one global ratio); no split statistics (mu = 1)
         slq_kwargs.update(s=1.0, cap=1.0, alloc="global", kprime=0.0)
         super().__init__(groups, lr=gamma0, weight_decay=0.0, **slq_kwargs)
-        if any(is_dtensor(p) for p in self.plist):
-            raise RuntimeError("slq probe: FSDP is not supported (run under DDP or on one GPU)")
+        # Under FSDP2 the parameters are sharded DTensors: v is created sharded like them, observe() updates the local shards, and the
+        # refresh runs on the trainer's shadow model (main.py sets probe.shadow_model), exactly as adana-slq's does.
         self.split_stats = False                       # the trainer skips the split-half gradient copy
 
     @torch.no_grad()
@@ -49,11 +49,21 @@ class SLQProbe(ADanaSLQ):
                 st["v"] = torch.zeros_like(p)
             st["step"] += 1
             Dm = self.delta / (self.delta + st["step"])
-            st["v"].mul_(1 - Dm).addcmul_(p.grad, p.grad, value=Dm)
+            g = local(p.grad)                          # this rank's shard under FSDP2 (the whole tensor otherwise)
+            local(st["v"]).mul_(1 - Dm).addcmul_(g, g, value=Dm)
         self._compute_ratio(self.delta / (self.delta + self.t))
 
     def step(self, closure=None):
         raise RuntimeError("SLQProbe is a measurement; call observe(), not step()")
+
+    @torch.no_grad()
+    def prime_state(self):
+        """Create the per-parameter state (step 0, v = 0, placed like the parameters) that a sharded checkpoint loads into; replaces
+        optim/utils._prime_optimizer_state, which would call step()."""
+        for p in self.plist:
+            if len(self.state[p]) == 0:
+                self.state[p]["step"] = 0
+                self.state[p]["v"] = torch.zeros_like(p)
 
     def zero_grad(self, set_to_none=True):
         pass                                           # the training optimizer owns the gradients

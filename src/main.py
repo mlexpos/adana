@@ -469,11 +469,11 @@ def main(args, parser):
         # the SLQ stability kernel of adana-slq / the hybrid measured beside an optimizer that does not use it (src/optim/slq_probe.py)
         if hasattr(opt, "refresh"):
             raise ValueError(f"--slq_probe: {args.opt} measures its own SLQ kernel")
-        if shadow_model is not None:
-            raise ValueError("--slq_probe is not supported under FSDP")
         if not args.slq_probe_g0 > 0:
             raise ValueError("--slq_probe needs --slq_probe_g0 > 0 (the kernel's peak rate gamma0)")
         opt.slq_probe = SLQProbe(group_specs, gamma0=args.slq_probe_g0, **slq_kwargs(args))
+        if shadow_model is not None:            # FSDP2: the refresh materializes the full weights into it, as adana-slq's does
+            opt.slq_probe.shadow_model = shadow_model
     if distributed_backend.is_master_process():
         print(f"\nOptimizer:\n{opt}")
 
