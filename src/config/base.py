@@ -44,6 +44,16 @@ def parse_args(base_parser, args, namespace):
         type=int,
         help="Tensor parallelism degree (default: 1 = disabled). Requires --distributed_backend fsdp.",
     )
+    # FSDP2 communication and precision.  Defaults: gather parameters once per optimizer step in bf16, keep them gathered across
+    # the gradient-accumulation window, accumulate gradients in fp32 (FSDP2 accumulates in reduce_dtype) and reduce-scatter
+    # once, in fp32.  --fsdp_reshard microstep --fsdp_param_dtype float32 --fsdp_reduce_dtype bfloat16 restores the old behaviour.
+    parser.add_argument("--fsdp_param_dtype", default="bfloat16", choices=["bfloat16", "float32"],
+                        help="dtype of the gathered (unsharded) parameters used in forward/backward; master weights stay fp32")
+    parser.add_argument("--fsdp_reduce_dtype", default="float32", choices=["float32", "bfloat16"],
+                        help="dtype of gradient accumulation across micro-steps and of the reduce-scatter")
+    parser.add_argument("--fsdp_reshard", default="step", choices=["step", "microstep"],
+                        help="step: gather once per optimizer step and keep parameters unsharded until the last micro-step's "
+                             "backward; microstep: reshard after every forward and backward (re-gather each micro-step)")
     parser.add_argument("--log_interval", default=50, type=int)
 
     # Checkpointing
@@ -273,6 +283,9 @@ def parse_args(base_parser, args, namespace):
                              "waterfill_v2, which takes N and N_T at the Gauss upper bound)")
     parser.add_argument("--slq_no_aitken", default=False, action="store_true",
                         help="disable the Aitken correction")
+    parser.add_argument("--slq_delta_const", default=0.0, type=float,
+                        help="hold ADana's rate at this constant Delta (both moments, the gain 1/Delta, the kernel K(Delta)); "
+                             "0.01 = an EMA with beta 0.99.  0 (default): log time, Delta_t = delta / (delta + t)")
     parser.add_argument("--slq_teff", default="auto", type=str, help="'auto' or a fixed T_eff (tokens per sequence)")
     parser.add_argument("--slq_gn", default="jvp", choices=["jvp", "jvpt", "fd"],
                         help="Gauss-Newton products: exact forward-mode AD (math SDPA), forward-mode AD with the fused Triton "
@@ -291,6 +304,11 @@ def parse_args(base_parser, args, namespace):
                              "--slq_refresh_ratio, e.g. '2@128,1.189@2048,1.414'")
     parser.add_argument("--slq_aitken_strict", default=False, action="store_true",
                         help="Aitken-extrapolate N only over a clearly geometric tail of the Gauss estimates")
+    parser.add_argument("--slq_probe", default=False, action="store_true",
+                        help="measure adana-slq's SLQ stability kernel beside an optimizer that does not use it (log-time v of its "
+                             "own, H_z = r GN r, the --slq_* estimator flags); the update is unchanged (src/optim/slq_probe.py)")
+    parser.add_argument("--slq_probe_g0", default=0.0, type=float,
+                        help="--slq_probe: the kernel's peak rate gamma0 (the hybrid's: d-muon's rate / 64)")
     parser.add_argument("--slq_polar_floor", default=2e-3, type=float,
                         help="muon-dana-slq: singular-value floor / |G|_F in the polar derivative of the SLQ operator")
     # hybrid-slq: SLQ-ADana with d-muon's step as the plain term of the hidden matrices (src/optim/hybrid_slq.py)

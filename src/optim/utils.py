@@ -15,12 +15,21 @@ import wandb
 # Background rsync thread handle for checkpoint reliability
 _rsync_thread = None
 
+# Checkpointing must never stop training. Time limits (seconds), overridable from the environment:
+#   CKPT_WAIT         how long rank 0 waits for the previous copy before the next checkpoint is skipped. The other
+#                     ranks wait in a collective meanwhile, so this must stay well below the NCCL timeout (600 s).
+#   CKPT_RSYNC_LIMIT  how long one copy to the project disk may run before it is abandoned (older copy kept).
+#   CKPT_FINAL_WAIT   how long the end of training waits for the last copy.
+CKPT_WAIT = float(os.environ.get("ADANA_CKPT_WAIT", 120))
+CKPT_RSYNC_LIMIT = float(os.environ.get("ADANA_CKPT_RSYNC_LIMIT", 3600))
+CKPT_FINAL_WAIT = float(os.environ.get("ADANA_CKPT_FINAL_WAIT", 1800))
+
 
 def _rsync_checkpoint_to_project(local_ckpt_dir, project_ckpt_dir):
     """Background rsync from local SLURM_TMPDIR checkpoint to project directory.
 
     Uses atomic pattern: rsync to temp dir, then mv to final location.
-    On failure, leaves temp dir intact (does not corrupt existing checkpoint).
+    On failure or timeout, leaves temp dir intact (does not corrupt existing checkpoint).
     """
     job_id = os.environ.get("SLURM_JOB_ID", "unknown")
     project_parent = Path(project_ckpt_dir).parent
@@ -34,6 +43,7 @@ def _rsync_checkpoint_to_project(local_ckpt_dir, project_ckpt_dir):
             ["rsync", "-a", "--delete", f"{local_ckpt_dir}/", f"{tmp_dir}/"],
             check=True,
             capture_output=True,
+            timeout=CKPT_RSYNC_LIMIT,
         )
         # Atomic rename: remove old final, move temp to final
         if final_dir.exists():
@@ -64,11 +74,22 @@ def _background_rsync(local_ckpt_dir, project_ckpt_dir):
     _rsync_thread.start()
 
 
-def wait_for_rsync():
-    """Wait for any in-flight background rsync to complete."""
+def wait_for_rsync(timeout=None):
+    """Wait for any in-flight background rsync, at most `timeout` seconds (None: no limit).
+    Returns True if no copy is in flight afterwards."""
     global _rsync_thread
     if _rsync_thread is not None and _rsync_thread.is_alive():
-        _rsync_thread.join()
+        _rsync_thread.join(timeout)
+    return _rsync_thread is None or not _rsync_thread.is_alive()
+
+
+def all_ranks_ok(flag, device):
+    """True iff `flag` is true on every rank (a collective: every rank must call it)."""
+    if not dist.is_initialized():
+        return bool(flag)
+    t = torch.tensor([1 if flag else 0], device=device if dist.get_backend() == "nccl" else "cpu")
+    dist.all_reduce(t, op=dist.ReduceOp.MIN)
+    return bool(t.item())
 
 
 def get_batch(datareader, device="cpu"):
@@ -257,6 +278,36 @@ def rsync_if_slurm(ckpt_dir: Path):
         _background_rsync(local_dir, project_dir)
 
 
+def has_tensor_state(opt):
+    """True once the optimizer holds per-parameter tensors (momentum buffers, moments); False before its first step."""
+    return any(torch.is_tensor(v) for st in getattr(opt, "state", {}).values() for v in st.values())
+
+
+def _prime_optimizer_state(opt):
+    """Create the optimizer's per-parameter tensors with one step at zero gradients and zero learning rates.
+
+    torch.distributed.checkpoint loads only the keys present in the state dict it is handed, so a fresh optimizer must already
+    hold every buffer.  torch's get_optimizer_state_dict does this step itself, but only when the state is empty: d-muon fills
+    its state with per-parameter flags (use_muon) at construction, so without this its momentum buffers and AdamW moments
+    would silently not be loaded.  The parameters are overwritten by the checkpoint afterwards."""
+    if has_tensor_state(opt):
+        return
+    params = [p for g in opt.param_groups for p in g["params"] if p.requires_grad]
+    if any(p.grad is not None for p in params):
+        return
+    for p in params:
+        p.grad = torch.zeros_like(p)
+    lrs = [g.get("lr") for g in opt.param_groups]
+    for g in opt.param_groups:
+        if "lr" in g:
+            g["lr"] = torch.tensor(0.0) if torch.is_tensor(g["lr"]) else 0.0
+    opt.step()
+    for g, lr in zip(opt.param_groups, lrs):
+        if lr is not None:
+            g["lr"] = lr
+    opt.zero_grad(set_to_none=True)
+
+
 def save_checkpoint(model, opt, scheduler, itr, ckpt_dir: Path, distributed_backend=None):
     # Determine if we should write to SLURM_TMPDIR first for speed + reliability.
     local_dir, project_ckpt_dir, is_slurm = _get_local_ckpt_dir(ckpt_dir)
@@ -280,12 +331,29 @@ def save_checkpoint(model, opt, scheduler, itr, ckpt_dir: Path, distributed_back
             get_model_state_dict, get_optimizer_state_dict, StateDictOptions,
         )
 
-        model_sd = get_model_state_dict(model)
-        opt_sd = get_optimizer_state_dict(model, opt)
+        # get_optimizer_state_dict keeps only "state" and "param_groups"; an optimizer's state outside them (the adana-slq
+        # estimator: step count, refresh schedule, quadrature, history, probe generator) is the same on every rank and goes
+        # into meta.pt below
+        has_extra = hasattr(opt, "extra_state_dict")
+        probe = getattr(opt, "slq_probe", None)     # --slq_probe: its sharded v through DCP, its estimator state in meta.pt
+        if has_extra:
+            opt._extra_elsewhere = True
+        if probe is not None:
+            probe._extra_elsewhere = True
+        try:
+            model_sd = get_model_state_dict(model)
+            opt_sd = get_optimizer_state_dict(model, opt)
+            probe_sd = get_optimizer_state_dict(model, probe) if probe is not None else None
+        finally:
+            opt.__dict__.pop("_extra_elsewhere", None)
+            if probe is not None:
+                probe.__dict__.pop("_extra_elsewhere", None)
         state_dict = {
             "model": model_sd,
             "optimizer": opt_sd,
         }
+        if probe_sd is not None:
+            state_dict["slq_probe"] = probe_sd
         dcp.save(state_dict, checkpoint_id=str(ckpt_dir / "sharded"))
 
         # Save scheduler and iteration on rank 0 only (small, not sharded)
@@ -295,6 +363,10 @@ def save_checkpoint(model, opt, scheduler, itr, ckpt_dir: Path, distributed_back
                 "scheduler": scheduler.state_dict() if scheduler is not None else None,
                 "itr": itr,
             }
+            if has_extra:
+                meta["opt_extra"] = opt.extra_state_dict()
+            if probe is not None:
+                meta["probe_extra"] = probe.extra_state_dict()
             torch.save(meta, ckpt_dir / "meta.pt")
     else:
         # DDP / single: standard full state dict save
@@ -307,6 +379,8 @@ def save_checkpoint(model, opt, scheduler, itr, ckpt_dir: Path, distributed_back
             "scheduler": scheduler.state_dict() if scheduler is not None else None,
             "itr": itr,
         }
+        if getattr(opt, "slq_probe", None) is not None:   # --slq_probe: its log-time v and estimator state
+            checkpoint["slq_probe"] = opt.slq_probe.state_dict()
         torch.save(checkpoint, ckpt_dir / "main.pt")
 
     # NOTE: rsync is NOT done here. The caller (base.py) must call
@@ -325,16 +399,44 @@ def load_checkpoint(model, opt, scheduler, ckpt_path, device, distributed_backen
 
         ckpt_dir = ckpt_path.parent if hasattr(ckpt_path, 'parent') else Path(ckpt_path).parent
 
-        model_sd = get_model_state_dict(model)
-        opt_sd = get_optimizer_state_dict(model, opt)
-        state_dict = {
-            "model": model_sd,
-            "optimizer": opt_sd,
-        }
-        dcp.load(state_dict, checkpoint_id=str(ckpt_dir / "sharded"))
+        # A fresh optimizer first takes one step with zero gradients and zero learning rates to create the state it loads into
+        # (_prime_optimizer_state); for adana-slq that step also advances the estimator, which load_extra_state_dict below
+        # overwrites with the saved one.
+        has_extra = hasattr(opt, "extra_state_dict")
+        probe = getattr(opt, "slq_probe", None)
+        if has_extra:
+            opt._extra_elsewhere = True
+        if probe is not None:
+            probe._extra_elsewhere = True
+        try:
+            _prime_optimizer_state(opt)
+            model_sd = get_model_state_dict(model)
+            opt_sd = get_optimizer_state_dict(model, opt)
+            state_dict = {
+                "model": model_sd,
+                "optimizer": opt_sd,
+            }
+            if probe is not None:
+                meta_keys = None
+                try:
+                    meta_keys = dcp.FileSystemReader(str(ckpt_dir / "sharded")).read_metadata().state_dict_metadata
+                except Exception:
+                    pass
+                if meta_keys is None or any(k.startswith("slq_probe") for k in meta_keys):
+                    probe.prime_state()
+                    state_dict["slq_probe"] = get_optimizer_state_dict(model, probe)
+                else:
+                    print("[slq-probe] sharded checkpoint has no probe state: the probe restarts at t = 0")
+            dcp.load(state_dict, checkpoint_id=str(ckpt_dir / "sharded"))
 
-        set_model_state_dict(model, state_dict["model"])
-        set_optimizer_state_dict(model, opt, state_dict["optimizer"])
+            set_model_state_dict(model, state_dict["model"])
+            set_optimizer_state_dict(model, opt, state_dict["optimizer"])
+            if "slq_probe" in state_dict:
+                set_optimizer_state_dict(model, probe, state_dict["slq_probe"])
+        finally:
+            opt.__dict__.pop("_extra_elsewhere", None)
+            if probe is not None:
+                probe.__dict__.pop("_extra_elsewhere", None)
 
         # Load scheduler and iteration from meta (saved by rank 0)
         try:
@@ -343,6 +445,10 @@ def load_checkpoint(model, opt, scheduler, ckpt_path, device, distributed_backen
             meta = torch.load(ckpt_dir / "meta.pt", map_location='cpu', weights_only=False)
         if scheduler is not None and meta.get("scheduler") is not None:
             scheduler.load_state_dict(meta["scheduler"])
+        if has_extra:
+            opt.load_extra_state_dict(meta.get("opt_extra", {}))
+        if probe is not None and "probe_extra" in meta:
+            probe.load_extra_state_dict(meta["probe_extra"])
         return meta["itr"]
     else:
         # DDP / single: standard full state dict load
@@ -355,6 +461,11 @@ def load_checkpoint(model, opt, scheduler, ckpt_path, device, distributed_backen
             ckpt = torch.load(ckpt_path, map_location='cpu', weights_only=False)
         model.load_state_dict(ckpt["model"])
         opt.load_state_dict(ckpt["optimizer"])
+        if getattr(opt, "slq_probe", None) is not None:
+            if "slq_probe" in ckpt:
+                opt.slq_probe.load_state_dict(ckpt["slq_probe"])
+            else:
+                print("[slq-probe] checkpoint has no probe state: the probe restarts at t = 0")
         if scheduler is not None:
             scheduler.load_state_dict(ckpt["scheduler"])
         itr = ckpt["itr"]
@@ -630,5 +741,9 @@ def log_optimizer_schedules(optimizer, optimizer_name):
         if b is not None:
             logs["momentum/beta1"] = float(b[0])
             logs["momentum/memory_steps"] = 1.0 / max(1.0 - float(b[0]), 1e-12)
+
+    probe = getattr(optimizer, "slq_probe", None)    # --slq_probe: the kernel measured beside the optimizer, under probe/
+    if probe is not None:
+        logs.update({f"probe/{k}": v for k, v in probe.diagnostics().items()})
 
     return logs

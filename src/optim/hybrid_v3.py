@@ -102,7 +102,7 @@ class HybridV3(HybridSLQ):
             finally:
                 torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = prev
         self.gA = self.gB = None
-        self._compute_ratio(self.delta / (self.delta + self.t + 1))
+        self._compute_ratio(self._D(self.t + 1))
         if self.meas.get("t") == self.t and self.history:
             # the SLQ refresh saved its record before the excess form existed: replace it with one that carries the v3 measurement,
             # the kernel and the ratio after it (slq_diag.npz: one row per refresh)
@@ -137,7 +137,7 @@ class HybridV3(HybridSLQ):
             for a_, b_ in zip(out, op2(v)):
                 a_.add_(b_).mul_(0.5)
             return out
-        D = self.delta / (self.delta + self.t + 1); g0 = self.lr * self.g0_mult
+        D = self._D(self.t + 1); g0 = self.lr * self.g0_mult
         dz = self.mdamp * D / g0
         teff = max(self.teff, 1.0); neff = 0.5 * self.batch_seqs * teff
         d2 = float(_dot([a_ - b_ for a_, b_ in zip(zA, zB)], [a_ - b_ for a_, b_ in zip(zA, zB)]))
@@ -295,7 +295,8 @@ class HybridV3(HybridSLQ):
         if self.rho_fixed is not None:
             return (f"[hybrid-v0] refresh t={self.t}: rho fixed {self.rho_fixed:g}, T_eff {self.teff:.1f}, K {self.N:.4g}, "
                     f"S {self.S:.4g} -> r {self.r_hid:.3g} [{'tf32' if self.tf32_now else 'fp32'}, floor ratio "
-                    f"{self.floor_ratio:.2g}, m {self.last_refresh.get('m_used', 0):.0f}, {self.last_refresh.get('seconds', 0):.0f}s]")
+                    f"{self.floor_ratio:.2g}, m {self.last_refresh.get('m_used', 0):.0f}, {self.last_refresh.get('seconds', 0):.0f}s, "
+                    f"peak {self.last_refresh.get('peak_gib', float('nan')):.1f} GiB]")
         if not q:
             return f"[hybrid-v3] refresh t={self.t}: SLQ only (no halves or curvature batch yet)"
         return (f"[hybrid-v3] refresh t={q['t']}: E_c {q['E_c']:.4g} E_half {q['E_half']:.4g} -> E_delta {q['E_delta']:.4g} (rich gap "

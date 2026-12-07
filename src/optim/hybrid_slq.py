@@ -47,6 +47,7 @@ import torch
 
 from .adana_slq import ADanaSLQ
 from .muon import zeropower_via_newtonschulz5
+from .dtensor_utils import is_dtensor, local, matrix_fn, sum_local_scalars
 
 
 class HybridSLQ(ADanaSLQ):
@@ -111,7 +112,7 @@ class HybridSLQ(ADanaSLQ):
     def _gamma0_star(self):
         """sup{g : N(Delta_{tau T}; g) <= S} on the current quadrature (bisection in log g)."""
         th = np.maximum(self.q["nodes"], 0.0); w = self.q["w"]
-        Dt = self.delta / (self.delta + self.g0_tau * self.cyc_T)
+        Dt = self._D(self.g0_tau * self.cyc_T)
         N = lambda g: float(np.sum(w * g * th / (g * th + Dt)))
         lo, hi = math.log(self.lr * 1e-3), math.log(self.lr * 1e3)
         if N(math.exp(hi)) <= self.S:
@@ -129,7 +130,7 @@ class HybridSLQ(ADanaSLQ):
             self.g0_star = self._gamma0_star()
             target = math.sqrt(self.g0_mult * self.g0_star / self.lr)            # halfway in log space
             self.g0_mult = float(min(self.g0_max, max(self.g0_mult, target)))
-            self._compute_ratio(self.delta / (self.delta + self.t + 1))
+            self._compute_ratio(self._D(self.t + 1))
 
     def _compute_ratio(self, D):
         lr0 = self.lr
@@ -195,9 +196,9 @@ class HybridSLQ(ADanaSLQ):
             with torch.enable_grad():
                 loss = closure()
         self.t += 1
-        Dm = self.delta / (self.delta + self.t)
+        Dm = self._D(self.t)
         self.Wb = (1 - Dm) * self.Wb + Dm; self.Cb = (1 - Dm) ** 2 * self.Cb + Dm * Dm
-        self._compute_ratio(self.delta / (self.delta + self.t))
+        self._compute_ratio(self._D(self.t))
         hmul = self.msign_lr / self.lr                     # msign peak relative to gamma0 (the group lr carries s(t) gamma0)
         for group in self.param_groups:
             g2 = group["lr"]
@@ -220,15 +221,17 @@ class HybridSLQ(ADanaSLQ):
                 st["step"] += 1
                 step = st["step"]
                 g = p.grad
-                Dm = self.delta / (self.delta + step)
+                Dm = self._D(step)
                 st["m"].lerp_(g, Dm)
                 st["v"].mul_(1 - Dm).addcmul_(g, g, value=Dm)
                 norm = torch.sqrt(st["v"]).add_(eps).reciprocal_()
                 mom = st["m"] * norm
-                st["mz2"] = (st["m"] * mom).sum()
+                st["mz2"] = (local(st["m"]) * local(mom)).sum()   # this rank's part (all of it unless sharded); summed below
                 if self.use_muon[i]:
                     st["buf"].mul_(self.beta).add_(g)
-                    u = zeropower_via_newtonschulz5(g.add(st["buf"], alpha=self.beta).bfloat16(), steps=self.ns_steps)
+                    # msign of the whole matrix: under FSDP2 the Nesterov input is gathered once, orthogonalised, and resharded
+                    u = matrix_fn(lambda G: zeropower_via_newtonschulz5(G, steps=self.ns_steps),
+                                  g.add(st["buf"], alpha=self.beta).bfloat16())
                     p.add_(u.to(p.dtype), alpha=-g2 * hmul * self._scale(p))
                 elif self.plain == "adamw":           # d-muon's AdamW direction (bias-corrected), at va gamma0
                     b1, b2 = self.adam_betas
@@ -243,9 +246,11 @@ class HybridSLQ(ADanaSLQ):
                 else:
                     wd_factor = -wd * schedule_factor
                 p.mul_(1 + wd_factor)
-        for i, p in enumerate(self.plist):
-            if "mz2" in self.state.get(p, {}):
-                self.mz2[i] = float(self.state[p]["mz2"])
+        # |m_T|_z^2 per tensor: one all-reduce of the local sums under FSDP2, one device sync in all cases
+        idx = [i for i, p in enumerate(self.plist) if "mz2" in self.state.get(p, {})]
+        sharded = any(is_dtensor(p) for p in self.plist)
+        for i, v in zip(idx, sum_local_scalars([self.state[self.plist[i]]["mz2"] for i in idx], sharded)):
+            self.mz2[i] = v
         return loss
 
     def _sk(self, G):
@@ -268,7 +273,7 @@ class HybridSLQ(ADanaSLQ):
         super().set_split_stats(half, full)
         if self.sk_F <= 0:
             return
-        D = self.delta / (self.delta + self.t + 1)          # the rate of the step that follows (m, v use the same)
+        D = self._D(self.t + 1)          # the rate of the step that follows (m, v use the same)
         self.sk_W = (1 - D) * self.sk_W + D; self.sk_C = (1 - D) ** 2 * self.sk_C + D * D
         for i, (h, f) in enumerate(zip(half, full)):
             if h is None or f is None:

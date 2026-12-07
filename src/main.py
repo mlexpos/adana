@@ -18,6 +18,7 @@ from optim.adafactor import Adafactor
 from optim.ademamix import AdEMAMix
 from optim.adopt import ADOPT
 from optim.base import train
+from optim.slq_probe import SLQProbe
 from optim.lamb import Lamb
 from optim.lion import Lion
 from optim.mars import MARS
@@ -77,22 +78,28 @@ def get_args():
     return final_args, parser
 
 
+def slq_kwargs(args):
+    """Budget / estimator options shared by the SLQ optimizers (adana-slq, soap-dana-slq, the hybrids) and the SLQ probe."""
+    return dict(
+        s=args.slq_s, kprime=args.slq_kprime, cap=args.slq_cap, alloc=args.slq_alloc,
+        m_max=args.slq_m, probes=args.slq_probes, slq_batch=args.slq_batch, slq_eps=args.slq_eps,
+        refresh_ratio=args.slq_refresh_ratio,
+        max_gap=(args.slq_max_gap if args.slq_max_gap > 0 else max(50, args.iterations // 8)),
+        first_refresh=args.slq_first_refresh, aitken=args.slq_aitken,
+        gn_chunk=args.slq_chunk, gn_cache=not args.slq_no_cache, type_frac=args.slq_type_frac,
+        reject_gap=args.slq_reject_gap, depth_ratio=args.slq_depth_ratio,
+        teff=args.slq_teff, gn_mode=args.slq_gn, batch_seqs=args.batch_size * args.acc_steps * getattr(args, "world_size", 1),
+        slq_tf32=args.slq_tf32, fp32_floor=args.slq_fp32_floor, refresh_sched=args.slq_refresh_sched,
+        aitken_strict=args.slq_aitken_strict, delta_const=args.slq_delta_const,
+    )
+
+
 def build_optimizer(args, model, group_specs):
     """Build optimizer from args using a registry pattern."""
     def slq_kw():
-        """Budget / estimator options shared by the SLQ optimizers (adana-slq, soap-dana-slq)."""
-        return dict(
-            s=args.slq_s, kprime=args.slq_kprime, cap=args.slq_cap, alloc=args.slq_alloc,
-            m_max=args.slq_m, probes=args.slq_probes, slq_batch=args.slq_batch, slq_eps=args.slq_eps,
-            refresh_ratio=args.slq_refresh_ratio,
-            max_gap=(args.slq_max_gap if args.slq_max_gap > 0 else max(50, args.iterations // 8)),
-            first_refresh=args.slq_first_refresh, aitken=args.slq_aitken,
-            gn_chunk=args.slq_chunk, gn_cache=not args.slq_no_cache, type_frac=args.slq_type_frac,
-            reject_gap=args.slq_reject_gap, depth_ratio=args.slq_depth_ratio,
-            teff=args.slq_teff, gn_mode=args.slq_gn, batch_seqs=args.batch_size * args.acc_steps * getattr(args, "world_size", 1),
-            slq_tf32=args.slq_tf32, fp32_floor=args.slq_fp32_floor, refresh_sched=args.slq_refresh_sched,
-            aitken_strict=args.slq_aitken_strict,
-        )
+        return slq_kwargs(args)
+    if args.slq_delta_const > 0 and args.opt in ("muon-dana-slq", "muon-dana-f2g", "soap-dana-slq"):
+        raise ValueError(f"--slq_delta_const: {args.opt} computes its own log-time rate (supported: adana-slq, hybrid-slq, hybrid-v3)")
 
     def _adamw():
         device_type = "cuda" if "cuda" in args.device else "cpu"
@@ -424,6 +431,14 @@ def main(args, parser):
     )  # todo: take care of initializing the model if args.use_pretrained != 'none'
     print(f"\nModel:\n{model}")
 
+    # FSDP2: an unwrapped copy of the architecture on the meta device (no memory).  Optimizers that measure the curvature
+    # (adana-slq family) load the full weights into it for the length of a refresh, since forward-mode AD cannot run on the
+    # sharded module.
+    shadow_model = None
+    if getattr(distributed_backend, "_is_fsdp", False):
+        with torch.device("meta"):
+            shadow_model = get_model(args)
+
     model = distributed_backend.transform_model(model)
 
     group_specs = distributed_backend.get_raw_model(model).get_parameter_group_specs()
@@ -456,6 +471,17 @@ def main(args, parser):
     args.world_size = distributed_backend.get_world_size()
 
     opt = build_optimizer(args, model, group_specs)
+    if shadow_model is not None and hasattr(opt, "refresh"):
+        opt.shadow_model = shadow_model
+    if args.slq_probe:
+        # the SLQ stability kernel of adana-slq / the hybrid measured beside an optimizer that does not use it (src/optim/slq_probe.py)
+        if hasattr(opt, "refresh"):
+            raise ValueError(f"--slq_probe: {args.opt} measures its own SLQ kernel")
+        if not args.slq_probe_g0 > 0:
+            raise ValueError("--slq_probe needs --slq_probe_g0 > 0 (the kernel's peak rate gamma0)")
+        opt.slq_probe = SLQProbe(group_specs, gamma0=args.slq_probe_g0, **slq_kwargs(args))
+        if shadow_model is not None:            # FSDP2: the refresh materializes the full weights into it, as adana-slq's does
+            opt.slq_probe.shadow_model = shadow_model
     if distributed_backend.is_master_process():
         print(f"\nOptimizer:\n{opt}")
 
@@ -543,6 +569,20 @@ def main(args, parser):
                 args.resume_from = str(exp_dir / "ckpts" / "latest")
         elif distributed_backend.is_master_process():
             exp_dir.mkdir(parents=True, exist_ok=True)
+
+    # A chained job (scripts/tamia_job.sh: jobs of at most 24 h, each resuming the last) whose run has already reached its last
+    # iteration: nothing to train.  Exit before compiling, and without rewriting summary.json.  (FSDP checkpoints only: their
+    # meta.pt holds the iteration; a DDP main.pt is too large to open for this.)
+    if args.resume_from is not None:
+        rdir = Path(args.resume_from)
+        rdir = rdir.parent if rdir.suffix == ".pt" else rdir
+        if (rdir / "meta.pt").exists():
+            itr = torch.load(rdir / "meta.pt", map_location="cpu", weights_only=False).get("itr", -1)
+            if itr >= args.iterations:
+                if distributed_backend.is_master_process():
+                    print(f"[resume] {rdir} is at iteration {itr} >= {args.iterations}: the run is complete; nothing to do")
+                distributed_backend.finalize()
+                return
 
     stats = train(
         model=model,

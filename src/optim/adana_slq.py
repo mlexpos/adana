@@ -35,6 +35,7 @@ Everything else (moments, weight decay, optional per-element SNR clip `clipsnr`)
 the whole update, so the ratio is computed at the peak LR.
 """
 import math
+import os
 import re
 import time
 from pathlib import Path
@@ -44,7 +45,8 @@ import torch
 import torch.distributed as dist
 
 from .adana import ADana
-from .slq_torch import GaussNewtonOperator, effective_tokens, slq
+from .slq_torch import GaussNewtonOperator, ShardedOperator, effective_tokens, slq
+from .dtensor_utils import full, is_dtensor, local, materialize, release, sum_local_scalars
 
 
 def _alloc_group(name):
@@ -90,10 +92,13 @@ class ADanaSLQ(ADana):
                  slq_eps=0.03, refresh_ratio=2.0, max_gap=100, teff="auto", batch_seqs=1, log_dir=None, seed=0,
                  gn_mode="jvp", first_refresh=4, aitken=None, gn_chunk=2, gn_cache=True,
                  type_frac=None, reject_gap=None, depth_ratio=0.6, slq_tf32=False, fp32_floor=0.0, refresh_sched=None,
-                 aitken_strict=False, rsched_tstar=None, rsched_kappa=1.0, rsched_measure=False):
+                 aitken_strict=False, rsched_tstar=None, rsched_kappa=1.0, rsched_measure=False, delta_const=0.0):
         super().__init__(params, lr=lr, delta=delta, kappa=1.0, epsilon=epsilon, weight_decay=weight_decay,
                          clipsnr=clipsnr, wd_decaying=wd_decaying, wd_ts=wd_ts, gamma_3_factor=1.0, use_foreach=False)
         self.s, self.kprime, self.cap, self.alloc = float(s), float(kprime), float(cap), alloc
+        # delta_const > 0: ADana's rate held at Delta = delta_const for both moments, the gain 1/Delta and the kernel K(Delta)
+        # (an EMA of fixed window 1/delta_const, e.g. 0.01 = 'beta 0.99'); 0 = log time, Delta_t = delta / (delta + t)
+        self.delta_const = float(delta_const)
         self.m_max, self.probes, self.slq_batch, self.slq_eps = int(m_max), int(probes), int(slq_batch), float(slq_eps)
         self.refresh_ratio, self.max_gap = float(refresh_ratio), int(max_gap)
         self.teff_mode = teff
@@ -152,6 +157,10 @@ class ADanaSLQ(ADana):
         self.rsched_tstar = None if rsched_tstar is None else float(rsched_tstar)
         self.rsched_kappa = float(rsched_kappa)
         self.rsched_measure = bool(rsched_measure)
+
+    def _D(self, t):
+        """ADana's rate at step t: delta / (delta + t) (log time), or the constant delta_const when it is set."""
+        return self.delta_const if self.delta_const > 0 else self.delta / (self.delta + t)
 
     def _setup_blocks(self, bnames):
         """Per-block bookkeeping for the budget.  A block is one parameter tensor here; subclasses may split a tensor
@@ -316,23 +325,40 @@ class ADanaSLQ(ADana):
         return a
 
     # ---------------------------------------------------------------- estimator inputs from the training loop
+    @property
+    def split_needed(self):
+        """The rule reads the split-half statistics: the buffer signal G_T (waterfill, waterfill_v2, typed) or mu (k' > 0).
+        Otherwise (global, independent or typed_v2 with k' = 0) they only feed the B / B_noise diagnostic."""
+        return self.alloc in ("waterfill", "waterfill_v2", "typed") or self.kprime > 0
+
+    @property
+    def fsdp_split_ok(self):
+        """Split-half statistics under FSDP2 (the trainer reduce-scatters the gradient at the middle micro-step as well): only
+        through this class's set_split_stats, which works on local shards; subclasses with their own are not ported."""
+        return type(self).set_split_stats is ADanaSLQ.set_split_stats
+
     @torch.no_grad()
     def set_split_stats(self, half, full):
         """half / full: per-parameter gradients accumulated over the first half / all micro-steps (averaged over ranks).
-        g1 = 2 half and g2 = 2 (full - half) are the mean gradients of the two halves of the (global) batch."""
+        g1 = 2 half and g2 = 2 (full - half) are the mean gradients of the two halves of the (global) batch.
+        Under FSDP2 the gradients are sharded: the three sums per tensor are taken on the local shards and summed across ranks in
+        one all-reduce (one device sync in all cases)."""
         L = len(self.plist)
         xg, dg, dz = np.zeros(L), np.zeros(L), np.zeros(L)
+        idx, vals = [], []
         for i, (p, h, f) in enumerate(zip(self.plist, half, full)):
             if h is None or f is None:
                 continue
-            g1 = 2.0 * h.float(); g2 = 2.0 * (f.float() - h.float())
+            hl, fl = local(h).float(), local(f).float()
+            g1 = 2.0 * hl; g2 = 2.0 * (fl - hl)
             d = g1 - g2
-            xg[i] = float((g1 * g2).sum()); dg[i] = float((d * d).sum())
+            dd = d * d
             st = self.state.get(p, {})
-            if "v" in st:
-                dz[i] = float((d * d / (torch.sqrt(st["v"]) + self.epsilon)).sum())
-            else:
-                dz[i] = dg[i]
+            dzi = (dd / (torch.sqrt(local(st["v"]).float()) + self.epsilon)).sum() if "v" in st else dd.sum()
+            idx.append(i); vals += [(g1 * g2).sum(), dd.sum(), dzi]
+        sums = sum_local_scalars(vals, any(is_dtensor(p) for p in self.plist))
+        for k, i in enumerate(idx):
+            xg[i], dg[i], dz[i] = sums[3 * k], sums[3 * k + 1], sums[3 * k + 2]
         self._accumulate_split(xg, dg, dz)
 
     def _accumulate_split(self, xg, dg, dz):
@@ -360,15 +386,20 @@ class ADanaSLQ(ADana):
         self.floor_ratio = float("nan")
         lam_prev = self.last_refresh.get("lam_max", float("nan"))
         if self.slq_tf32 and self.fp32_floor > 0 and math.isfinite(lam_prev) and lam_prev > 0:
-            theta = self.delta / (self.delta + self._next_after(self.t) + 1) / (self.lr * getattr(self, "g0_mult", 1.0))
+            theta = self._D(self._next_after(self.t) + 1) / (self.lr * getattr(self, "g0_mult", 1.0))
             self.floor_ratio = theta / (2.0 ** -11 * lam_prev)
         self.tf32_now = self.slq_tf32 and not self.floor_ratio < self.fp32_floor
         prev = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
         torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = self.tf32_now
+        cuda = x.is_cuda
+        if cuda:                                    # the refresh's own peak memory (training steps after it record theirs again)
+            torch.cuda.reset_peak_memory_stats(x.device)
         try:
             self._refresh(model, x, y)
         finally:
             torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = prev
+        if cuda:
+            self.last_refresh["peak_gib"] = torch.cuda.max_memory_allocated(x.device) / 2 ** 30
 
     def _refresh(self, model, x, y):
         t0 = time.time()
@@ -382,12 +413,54 @@ class ADanaSLQ(ADana):
         xb, yb = x[: self.slq_batch], y[: self.slq_batch]
         was_training = model.training
         model.eval()
-        op = GaussNewtonOperator(model, names, self.plist, xb, yb, r=self._slq_r(), mode=self.gn_mode,
-                                 chunk=self.gn_chunk, cache=self.gn_cache)
-        D_now = self.delta / (self.delta + self.t + 1)
-        D_next = self.delta / (self.delta + self._next_after(self.t) + 1)
-        res = slq(op, self.plist, m_max=self.m_max, probes=self.probes, eps=self.slq_eps, g=self.lr,
-                  D_check=[D_now, D_next], generator=self.gen, splits=self._slq_splits(), aitken_strict=self.aitken_strict)
+        # Under FSDP2 the parameters are sharded DTensors, which functional_call / torch.func.jvp cannot use.  The trainer gives the
+        # optimizer an unwrapped copy of the architecture built on the meta device (shadow_model); for the length of the refresh it
+        # holds the full fp32 weights (gathered once: the weights do not change during a refresh), and the Gauss-Newton products,
+        # the Lanczos recurrence and T_eff run on it exactly as under DDP (full-size vectors, products averaged across ranks).
+        shadow = None
+        if any(is_dtensor(p) for p in self.plist):
+            shadow = getattr(self, "shadow_model", None)
+            if shadow is None:
+                raise RuntimeError("adana-slq under FSDP needs opt.shadow_model (an unwrapped copy of the model on the meta device)")
+            sp = materialize(shadow, model)
+            shadow.eval()
+            op_model, pl = shadow, [sp[n] for n in names]
+        else:
+            op_model, pl = model, self.plist
+        if shadow is not None and os.environ.get("ADANA_SLQ_REPLICATED") != "1":
+            # sharded recurrence: the Lanczos vectors and r are DTensors sharded like the parameters (1 / world of the memory);
+            # each product gathers r u, runs on the full weights and this rank's sequences, and is reduce-scattered back
+            op = ShardedOperator(GaussNewtonOperator(op_model, names, pl, xb, yb, r=None, mode=self.gn_mode, chunk=self.gn_chunk,
+                                                     cache=self.gn_cache, reduce=False), self.plist, self._slq_r(sharded=True))
+            vecs = self.plist
+        else:
+            op = GaussNewtonOperator(op_model, names, pl, xb, yb, r=self._slq_r(), mode=self.gn_mode,
+                                     chunk=self.gn_chunk, cache=self.gn_cache)
+            vecs = pl
+        D_now = self._D(self.t + 1)
+        D_next = self._D(self._next_after(self.t) + 1)
+        if shadow is not None and os.environ.get("ADANA_SLQ_COMPARE") == "1":
+            # diagnostic: the replicated recurrence on the same weights, curvature batch and probe, before the sharded one
+            g_state = self.gen.get_state()
+            op_r = GaussNewtonOperator(op_model, names, pl, xb, yb, r=self._slq_r(), mode=self.gn_mode, chunk=self.gn_chunk,
+                                       cache=self.gn_cache)
+            res_r = slq(op_r, pl, m_max=self.m_max, probes=self.probes, eps=self.slq_eps, g=self.lr, D_check=[D_now, D_next],
+                        generator=self.gen, splits=self._slq_splits(), aitken_strict=self.aitken_strict)
+            del op_r
+            self.gen.set_state(g_state)
+        res = slq(op, vecs, m_max=self.m_max, probes=self.probes, eps=self.slq_eps, g=self.lr,
+                  D_check=[D_now, D_next], generator=self.gen, splits=self._slq_splits(), aitken_strict=self.aitken_strict,
+                  abs_gap=getattr(self, "abs_gap", False))
+        if shadow is not None and os.environ.get("ADANA_SLQ_COMPARE") == "1" and (not dist.is_initialized() or dist.get_rank() == 0):
+            gq = self.lr * getattr(self, "g0_mult", 1.0)
+            Nq = lambda rr: float(np.sum(rr["weights"].reshape(-1) * gq * np.maximum(rr["nodes"].reshape(-1), 0)
+                                         / (gq * np.maximum(rr["nodes"].reshape(-1), 0) + D_now)))
+            top3 = lambda rr: [float(f"{x:.4g}") for x in np.sort(rr["nodes"].reshape(-1))[::-1][:3]]
+            print(f"[slq-compare] t={self.t}: N(Delta_t) replicated {Nq(res_r):.6g} sharded {Nq(res):.6g} "
+                  f"(ratio {Nq(res) / max(Nq(res_r), 1e-30):.6f}); m {int(res_r['m_used'].mean())}/{int(res['m_used'].mean())}; "
+                  f"lam_max {res_r['lam_max']:.6g}/{res['lam_max']:.6g}; top nodes rep {top3(res_r)} "
+                  f"shard {top3(res)}", flush=True)
+            del res_r
         K = res["nodes"].size
         nodes = res["nodes"].reshape(K)
         w = res["weights"].reshape(K)
@@ -397,8 +470,9 @@ class ADanaSLQ(ADana):
         corr = float(np.mean(res["aitken"])) if self.aitken else 1.0
         # reject_gap < 0 (waterfill_v2): always adopt the fresh quadrature.  Rejecting a non-converged refresh replaces a
         # certified bound on the current operator by the previous quadrature, which bounds nothing at the new point.
+        gaps = np.abs(res["gap"]) if getattr(self, "abs_gap", False) else res["gap"]
         accepted = (self.reject_gap < 0 or bool(np.all(res["converged"]))
-                    or float(np.nanmax(res["gap"])) <= self.reject_gap)
+                    or float(np.nanmax(gaps)) <= self.reject_gap)
         if accepted:
             self.q = dict(nodes=nodes, w=w * corr, wT=wT * corr, trF=float(np.sum(w * np.maximum(nodes, 0.0))),
                           lam_max=res["lam_max"])
@@ -407,12 +481,16 @@ class ADanaSLQ(ADana):
         te_new = float("nan")
         if self.teff_mode == "auto":
             with torch.enable_grad():
-                te_new, _, _ = effective_tokens(model, self.plist, xb, yb, generator=self.gen)
+                te_new, _, _ = effective_tokens(op_model, pl, xb, yb, generator=self.gen)
             if dist.is_available() and dist.is_initialized():
                 tt = torch.tensor([te_new], device=x.device, dtype=torch.float64); dist.all_reduce(tt)
                 te_new = float(tt) / dist.get_world_size()
             te_new = float(np.clip(te_new, 1.0, yb.shape[1]))
             self.teff = te_new if self.n_refresh == 0 else math.sqrt(self.teff * te_new)
+        del op, vecs
+        if shadow is not None:
+            del pl, sp
+            release(shadow)
         if was_training:
             model.train()
         dt = time.time() - t0
@@ -422,18 +500,25 @@ class ADanaSLQ(ADana):
                                  N_hi=float(np.mean(res["N_hi"][:, 0])) if res["N_hi"].size else float("nan"),
                                  N_lo=float(np.mean(res["N_lo"][:, 0])) if res["N_lo"].size else float("nan"),
                                  lam_max=res["lam_max"], trF=float(np.sum(w * np.maximum(nodes, 0.0))),
-                                 teff_raw=te_new, seconds=dt, tf32=float(self.tf32_now), floor_ratio=self.floor_ratio)
+                                 teff_raw=te_new, seconds=dt, tf32=float(self.tf32_now), floor_ratio=self.floor_ratio,
+                                 peak_gib=float("nan"))            # set by refresh() once the refresh has finished
         self.next_refresh = self._next_after(self.t)
-        self._compute_ratio(self.delta / (self.delta + self.t + 1))
+        self._compute_ratio(self._D(self.t + 1))
         if self.q is not None:
             self._save_diag()
 
-    def _slq_r(self):
-        """r = P^{-1/2} per tensor (the z coordinates of the quadrature): Adam's diagonal (sqrt(v) + eps)^{-1/2}."""
+    def _slq_r(self, sharded=False):
+        """r = P^{-1/2} per tensor (the z coordinates of the quadrature): Adam's diagonal (sqrt(v) + eps)^{-1/2}.
+        sharded: placed like the parameters (DTensors under FSDP2, for the sharded recurrence); otherwise full tensors (v gathered
+        under FSDP2) for full-size vectors."""
         r = []
         for p in self.plist:
             st = self.state.get(p, {})
-            r.append((torch.sqrt(st["v"]) + self.epsilon).rsqrt() if "v" in st else torch.ones_like(p))
+            if sharded:
+                r.append((torch.sqrt(st["v"]) + self.epsilon).rsqrt() if "v" in st else torch.ones_like(p))
+            else:
+                r.append((torch.sqrt(full(st["v"])) + self.epsilon).rsqrt() if "v" in st
+                         else torch.ones(p.shape, device=p.device, dtype=p.dtype))
         return r
 
     def _slq_splits(self):
@@ -449,7 +534,12 @@ class ADanaSLQ(ADana):
     # does not see: a resumed run would restart the estimator at t = 0 (r = 0 until the first refresh, refreshes on the early
     # schedule).  state_dict() adds every such attribute under "slq_extra" (tensors moved to the CPU) plus the probe generator's
     # state; load_state_dict() restores them.  Excluded: torch's own fields, parameter references, compiled functions, log_dir.
-    _EXTRA_SKIP = {"state", "param_groups", "defaults", "plist", "pidx", "gen", "log_dir", "_compiled_functions", "_gen_state"}
+    # Under FSDP the checkpoint goes through torch.distributed.checkpoint, whose get/set_optimizer_state_dict keep only "state" and
+    # "param_groups": the estimator state is then written separately (extra_state_dict(), rank 0, in meta.pt) and restored with
+    # load_extra_state_dict() after the sharded state (optim/utils.py).  It is the same on every rank (all its inputs are
+    # all-reduced), so rank 0's copy is the state of every rank.
+    _EXTRA_SKIP = {"state", "param_groups", "defaults", "plist", "pidx", "gen", "log_dir", "_compiled_functions", "_gen_state",
+                   "shadow_model", "_extra_elsewhere"}
 
     @staticmethod
     def _map_tensors(x, fn):
@@ -461,23 +551,25 @@ class ADanaSLQ(ADana):
             return type(x)(ADanaSLQ._map_tensors(v, fn) for v in x)
         return x
 
-    def state_dict(self):
-        sd = super().state_dict()
+    def extra_state_dict(self):
+        """The estimator state that Optimizer.state_dict() does not see (see above), on the CPU."""
+        def cpu(t):
+            if is_dtensor(t):   # a sharded tensor saved from one rank would silently keep one shard
+                raise TypeError("adana-slq: a DTensor in the estimator state cannot be checkpointed from one rank")
+            return t.detach().cpu().clone()
         extra = {}
         for k, v in self.__dict__.items():
             if k in self._EXTRA_SKIP or k.startswith(("_optimizer", "_warned", "_zero_grad", "_patched")) or callable(v):
                 continue
-            extra[k] = self._map_tensors(v, lambda t: t.detach().cpu().clone())
-        sd["slq_extra"] = extra
-        if self.gen is not None:
-            sd["slq_gen_state"] = self.gen.get_state()
-        return sd
+            try:
+                extra[k] = self._map_tensors(v, cpu)
+            except TypeError as e:
+                raise TypeError(f"{e} (attribute {k!r})") from None
+        return {"slq_extra": extra, "slq_gen_state": self.gen.get_state() if self.gen is not None else getattr(self, "_gen_state", None)}
 
-    def load_state_dict(self, state_dict):
-        state_dict = dict(state_dict)
-        extra = state_dict.pop("slq_extra", None)
-        gen_state = state_dict.pop("slq_gen_state", None)
-        super().load_state_dict(state_dict)
+    def load_extra_state_dict(self, sd):
+        self.__dict__.pop("_extra_elsewhere", None)
+        extra, gen_state = sd.get("slq_extra"), sd.get("slq_gen_state")
         if extra is None:
             print("[adana-slq] checkpoint has no estimator state (saved before 2026-11-11): the estimator restarts at t = 0")
             return
@@ -487,6 +579,21 @@ class ADanaSLQ(ADana):
         self._gen_state = gen_state                     # applied when _refresh creates the generator on the batch's device
         self.gen = None
 
+    def state_dict(self):
+        sd = super().state_dict()
+        if getattr(self, "_extra_elsewhere", False):    # FSDP: written separately by optim/utils.save_checkpoint
+            return sd
+        sd.update(self.extra_state_dict())
+        return sd
+
+    def load_state_dict(self, state_dict):
+        state_dict = dict(state_dict)
+        extra = {k: state_dict.pop(k, None) for k in ("slq_extra", "slq_gen_state")}
+        super().load_state_dict(state_dict)
+        if getattr(self, "_extra_elsewhere", False):    # FSDP: restored by optim/utils.load_checkpoint after this call
+            return
+        self.load_extra_state_dict(extra)
+
     # ---------------------------------------------------------------- step
     @torch.no_grad()
     def step(self, closure=None):
@@ -495,7 +602,7 @@ class ADanaSLQ(ADana):
             with torch.enable_grad():
                 loss = closure()
         self.t += 1
-        D = self.delta / (self.delta + self.t)
+        D = self._D(self.t)
         self._compute_ratio(D)
         A_by_param = {id(p): self.A[i] for i, p in enumerate(self.plist)}
         for group in self.param_groups:
@@ -514,9 +621,12 @@ class ADanaSLQ(ADana):
                 state["step"] += 1
                 step = state["step"]
                 dev = p.device
-                fn = self._get_compiled_fn(p.shape)
-                _, _, mz2 = fn(p, p.grad, state["m"], state["v"],
-                               torch.tensor(self.delta / (self.delta + step), device=dev, dtype=torch.float32),
+                # the update is elementwise, so under FSDP2 it runs on this rank's shards (plain tensors, in place: the compiled
+                # function never sees a DTensor) and mz2 is this rank's part of |m_T|_z^2, summed across ranks below
+                pl_, gl, ml, vl = local(p), local(p.grad), local(state["m"]), local(state["v"])
+                fn = self._get_compiled_fn(pl_.shape)
+                _, _, mz2 = fn(pl_, gl, ml, vl,
+                               torch.tensor(self._D(step), device=dev, dtype=torch.float32),
                                torch.tensor(g2, device=dev, dtype=torch.float32),
                                torch.tensor(A_by_param[id(p)], device=dev, dtype=torch.float32),
                                torch.tensor(schedule_factor, device=dev, dtype=torch.float32),
@@ -524,9 +634,10 @@ class ADanaSLQ(ADana):
                                torch.tensor(step, device=dev, dtype=torch.float32),
                                eps, self.clipsnr, self.wd_decaying, self.wd_ts)
                 state["mz2"] = mz2
-        for i, p in enumerate(self.plist):
-            if "mz2" in self.state.get(p, {}):
-                self.mz2[i] = float(self.state[p]["mz2"])
+        idx = [i for i, p in enumerate(self.plist) if "mz2" in self.state.get(p, {})]
+        sharded = any(is_dtensor(p) for p in self.plist)
+        for i, v in zip(idx, sum_local_scalars([self.state[self.plist[i]]["mz2"] for i in idx], sharded)):
+            self.mz2[i] = v
         return loss
 
     # ---------------------------------------------------------------- logging
@@ -579,7 +690,7 @@ class ADanaSLQ(ADana):
                                  lam_max=self.q["lam_max"], **{k: v for k, v in self.last_refresh.items() if k not in ("t", "lam_max")}))
         out = {"names": np.array(self.bnames)}
         for k in self.history[0]:
-            vals = [h[k] for h in self.history]
+            vals = [h.get(k, float("nan")) for h in self.history]      # keys added in later versions: NaN in older rows
             try:
                 out[k] = np.array(vals)
             except ValueError:
