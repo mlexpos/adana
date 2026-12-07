@@ -92,7 +92,7 @@ class ADanaSLQ(ADana):
                  slq_eps=0.03, refresh_ratio=2.0, max_gap=100, teff="auto", batch_seqs=1, log_dir=None, seed=0,
                  gn_mode="jvp", first_refresh=4, aitken=None, gn_chunk=2, gn_cache=True,
                  type_frac=None, reject_gap=None, depth_ratio=0.6, slq_tf32=False, fp32_floor=0.0, refresh_sched=None,
-                 aitken_strict=False, delta_const=0.0):
+                 aitken_strict=False, rsched_tstar=None, rsched_kappa=1.0, rsched_measure=False, delta_const=0.0):
         super().__init__(params, lr=lr, delta=delta, kappa=1.0, epsilon=epsilon, weight_decay=weight_decay,
                          clipsnr=clipsnr, wd_decaying=wd_decaying, wd_ts=wd_ts, gamma_3_factor=1.0, use_foreach=False)
         self.s, self.kprime, self.cap, self.alloc = float(s), float(kprime), float(cap), alloc
@@ -151,6 +151,12 @@ class ADanaSLQ(ADana):
         self.n_split = 0; self.spent = 0.0
         self.n_refresh = 0; self.refresh_seconds = 0.0; self.last_refresh = {}
         self.history = []
+        # hand schedule for the ratio (replaces the SLQ rule): r(t) = min(cap, (t*/t)^kappa). With rsched_measure the SLQ
+        # measurement still runs on its usual refresh schedule and N, NT, S (and the ratio the rule would apply) are computed and
+        # logged as diagnostics only; the applied ratio is always the schedule's.
+        self.rsched_tstar = None if rsched_tstar is None else float(rsched_tstar)
+        self.rsched_kappa = float(rsched_kappa)
+        self.rsched_measure = bool(rsched_measure)
 
     def _D(self, t):
         """ADana's rate at step t: delta / (delta + t) (log time), or the constant delta_const when it is set."""
@@ -200,9 +206,25 @@ class ADanaSLQ(ADana):
         return self._compiled_functions[ndim]
 
     # ---------------------------------------------------------------- the rule
+    def scheduled_ratio(self, t):
+        """r(t) = min(cap, (t*/t)^kappa): the cap up to t*, then a power-law decay with exponent kappa."""
+        return min(self.cap, (self.rsched_tstar / max(float(t), 1.0)) ** self.rsched_kappa)
+
     def _compute_ratio(self, D):
         L = len(self.bnames)
         self.Delta = D
+        if self.rsched_tstar is not None:
+            if self.rsched_measure and self.q is not None:
+                self._rule_ratio(D)                 # diagnostics: N, NT, S and the rule's ratio (overwritten below)
+            self.ratio = np.full(L, self.scheduled_ratio(self.t))
+            self.afrac = np.ones(L)
+            self.A = self.ratio / D
+            return
+        self._rule_ratio(D)
+
+    def _rule_ratio(self, D):
+        """The SLQ rule: N(D), NT(D), the budget S and the ratio (self.ratio, self.afrac, self.spent, self.A)."""
+        L = len(self.bnames)
         if self.q is None:
             self.ratio[:] = 0.0; self.A[:] = 0.0; self.afrac[:] = 1.0
             return
@@ -351,6 +373,8 @@ class ADanaSLQ(ADana):
         self.n_split += 1
 
     def needs_refresh(self):
+        if self.rsched_tstar is not None and not self.rsched_measure:
+            return False                            # scheduled ratio without measurement
         return self.t >= self.next_refresh
 
     @torch.no_grad()

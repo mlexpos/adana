@@ -237,6 +237,26 @@ def test_split_buffers_sketch():
     assert abs(est / true - 1) < 0.05, (est, true)
 
 
+def test_ratio_schedule():
+    """--slq_rsched_* in the hybrid: r(t) = min(cap, (t*/t)^kappa) on every tensor, A = r / Delta_t, never a refresh (so the
+    gamma0 rule never moves gamma0), and the msign step on the hidden matrices is unchanged."""
+    model, names, params = _model(V=11)
+    tstar, kappa, delta = 4.0, 0.5, 8.0
+    o = HybridSLQ([{"params": params, "param_names": names}], lr=0.01, msign_lr=0.01, delta=delta, plain="adamw", va=64.0,
+                  cyc_T=12, g0_rule=True, rsched_tstar=tstar, rsched_kappa=kappa)
+    assert any(o.use_muon)
+    for it in range(10):
+        x = torch.randint(0, 11, (4, 6)); y = (x + 1) % 11
+        o.zero_grad(); model(x, targets=y)["loss"].backward()
+        assert not o.needs_refresh()
+        o.step()
+        t = o.t
+        r = 1.0 if t <= tstar else (tstar / t) ** kappa
+        assert np.allclose(o.ratio, r) and np.allclose(o.A, r / (delta / (delta + t))), (t, o.ratio, r)
+    assert o.n_refresh == 0 and o.g0_mult == 1.0
+    assert all(torch.isfinite(p).all() for p in params)
+
+
 if __name__ == "__main__":
     for k, f in list(globals().items()):
         if k.startswith("test_"):
