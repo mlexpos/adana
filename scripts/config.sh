@@ -87,6 +87,8 @@ case "$DSTAR_CLUSTER" in
         source "$HOME/danastarenv/bin/activate" 2>/dev/null || true
         ;;
     rorqual)
+        # StdEnv/2023 must come first: without it python/3.13 fails silently and the system python 3.11 is used
+        module load StdEnv/2023 2>/dev/null || true
         module load gcc 2>/dev/null || true
         module load arrow/21.0.0 2>/dev/null || true
         module load python/3.13 2>/dev/null || true

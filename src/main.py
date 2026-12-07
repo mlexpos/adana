@@ -252,6 +252,9 @@ def build_optimizer(args, model, group_specs):
             group_specs, lr=args.lr, delta=args.delta,
             weight_decay=args.weight_decay, clipsnr=(args.clipsnr if args.slq_clipsnr else None),
             wd_decaying=args.wd_decaying, wd_ts=args.wd_ts, **slq_kw(),
+            rsched_tstar=(args.slq_rsched_tstar * args.iterations if args.slq_rsched_tstar is not None else None),
+            rsched_kappa=args.slq_rsched_kappa,
+            rsched_measure=args.slq_rsched_measure,
         ),
         # momentum-free Muon (d-muon's update) as the stochastic gradient, with SLQ-budgeted DANA momentum on top
         # (see src/optim/muon_dana_slq.py)
@@ -267,6 +270,9 @@ def build_optimizer(args, model, group_specs):
             matched_rms=args.matched_adamw_rms, plain=args.hyb_plain, adam_betas=(args.beta1, args.beta2),
             cyc=args.hyb_cyc, cyc_T=args.iterations, small_off=args.hyb_small_off, g0_rule=args.hyb_g0_rule,
             g0_tau=args.hyb_g0_tau, g0_tmax=args.hyb_g0_tmax, g0_max=args.hyb_g0_max, subset=args.hyb_subset, sketch=args.hyb_sketch, **slq_kw(),
+            rsched_tstar=(args.slq_rsched_tstar * args.iterations if args.slq_rsched_tstar is not None else None),
+            rsched_kappa=args.slq_rsched_kappa,
+            rsched_measure=args.slq_rsched_measure,
         ),
         # the ladder study's version-3 hybrid: measured projected excess fraction, one global ratio (src/optim/hybrid_v3.py)
         "hybrid-v3": lambda: HybridV3(

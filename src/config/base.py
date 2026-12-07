@@ -237,6 +237,13 @@ def parse_args(base_parser, args, namespace):
     parser.add_argument("--slq_kprime", default=0.0, type=float,
                         help="signal-fraction multiplier mu = min(1, k'/B_noise), k' in sequences; <= 0 disables")
     parser.add_argument("--slq_cap", default=1.0, type=float, help="cap on gamma_3/gamma_2")
+    parser.add_argument("--slq_rsched_tstar", default=None, type=float,
+                        help="adana-slq: replace the SLQ rule by the hand schedule r(t) = min(cap, (t*/t)^kappa) with "
+                             "t* = this fraction of --iterations (no SLQ measurement)")
+    parser.add_argument("--slq_rsched_kappa", default=1.0, type=float, help="adana-slq: exponent kappa of the ratio schedule")
+    parser.add_argument("--slq_rsched_measure", action="store_true",
+                        help="adana-slq with --slq_rsched_tstar: keep the SLQ measurement (usual refresh schedule) and log N(Delta_t), "
+                             "the budget and the rule's ratio as diagnostics; the applied ratio stays the hand schedule")
     parser.add_argument("--slq_alloc", default="global",
                         choices=["global", "waterfill", "waterfill_v2", "typed", "typed_v2", "independent"],
                         help="waterfill_v2: water-filling with N at the Gauss bound, every refresh adopted, and the "

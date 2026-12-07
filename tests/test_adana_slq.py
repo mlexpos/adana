@@ -338,6 +338,55 @@ def test_effective_tokens_limits():
     assert 1.0 <= te <= 6.0 * 3, te
 
 
+def test_ratio_schedule():
+    """--slq_rsched_*: r(t) = min(cap, (t*/t)^kappa) on every tensor, A = r / Delta_t, and never a refresh."""
+    model, names, params, x, y = _setup(B=8, T=6)
+    tstar, kappa, delta = 5.0, 0.75, 8.0
+    o = ADanaSLQ([{"params": params, "param_names": names}], lr=0.05, delta=delta, rsched_tstar=tstar,
+                 rsched_kappa=kappa)
+    for it in range(12):
+        xb = torch.randint(0, 11, (8, 6)); yb = (xb + 1) % 11
+        o.zero_grad(); model(xb, targets=yb)["loss"].backward()
+        assert not o.needs_refresh()
+        o.step()
+        t = o.t
+        r = 1.0 if t <= tstar else (tstar / t) ** kappa
+        assert np.allclose(o.ratio, r) and np.allclose(o.A, r / (delta / (delta + t))), (t, o.ratio[0], r)
+    assert o.n_refresh == 0 and o.q is None
+    assert np.isfinite([float(p.detach().abs().max()) for p in params]).all()
+    # cap applies; t* = inf -> r = cap everywhere
+    o2 = ADanaSLQ([{"params": params, "param_names": names}], lr=0.05, cap=0.5, rsched_tstar=1e9, rsched_kappa=0.5)
+    assert o2.scheduled_ratio(1) == 0.5 and o2.scheduled_ratio(10**6) == 0.5
+
+
+
+def test_ratio_schedule_measured():
+    """--slq_rsched_measure: the hand schedule with the SLQ measurement kept as a diagnostic. Refreshes run on the usual
+    schedule and N(Delta_t) is logged, the applied ratio is still the schedule's, and the trajectory equals the unmeasured run."""
+    tstar, kappa, delta = 5.0, 0.75, 8.0
+    g = torch.Generator().manual_seed(1)
+    data = [torch.randint(0, 11, (8, 6), generator=g) for _ in range(12)]
+    runs = {}
+    for measure in (False, True):
+        model, names, params, x, y = _setup(B=8, T=6)
+        o = ADanaSLQ([{"params": params, "param_names": names}], lr=0.05, delta=delta, rsched_tstar=tstar, rsched_kappa=kappa,
+                     rsched_measure=measure, m_max=8, probes=1, slq_batch=4, batch_seqs=8, max_gap=3)
+        Ns = []
+        for xb in data:
+            yb = (xb + 1) % 11
+            o.zero_grad(); model(xb, targets=yb)["loss"].backward()
+            if o.needs_refresh():
+                o.refresh(model, xb, yb)
+            o.step()
+            t = o.t; r = 1.0 if t <= tstar else (tstar / t) ** kappa
+            assert np.allclose(o.ratio, r) and np.allclose(o.A, r / (delta / (delta + t))), (measure, t, o.ratio[0], r)
+            Ns.append(o.diagnostics()["slq/N"])
+        runs[measure] = ([p.detach().clone() for p in params], o, Ns)
+    p0, o0, N0 = runs[False]; p1, o1, N1 = runs[True]
+    assert o0.n_refresh == 0 and all(n == 0.0 for n in N0)
+    assert o1.n_refresh >= 2 and o1.q is not None and np.isfinite(N1).all() and N1[-1] > 0, (o1.n_refresh, N1)
+    assert all(torch.allclose(a, b, rtol=1e-5, atol=1e-6) for a, b in zip(p0, p1))      # measurement does not change training
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
