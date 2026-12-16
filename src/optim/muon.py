@@ -164,6 +164,8 @@ class DistributedMuon(torch.optim.Optimizer):
         ns_steps=5,
         adamw_betas=(0.95, 0.95),
         adamw_eps=1e-8,
+        wd_decaying=False,
+        wd_ts=1.0,
     ):
 
         defaults = dict(
@@ -179,6 +181,11 @@ class DistributedMuon(torch.optim.Optimizer):
 
         super().__init__(param_groups, defaults)
         self.distributed_mode = False
+        # Log-time weight decay (overtrain study): independent form, as adamw-decaying-wd,
+        #   p <- p (1 - s_t wd / (1 + t / wd_ts)),  s_t = lr_t / peak lr,
+        # with wd = omega / wd_ts from launch.sh.  Off: d-muon's usual coupled decay p <- p (1 - lr_t wd).
+        self.wd_decaying = bool(wd_decaying)
+        self.wd_ts = float(wd_ts)
         # Sort parameters into those for which we will use Muon, and those for which we will not
         for group in self.param_groups:
             for p in group["params"]:
@@ -187,6 +194,13 @@ class DistributedMuon(torch.optim.Optimizer):
                     self.state[p]["use_muon"] = True
                 else:
                     self.state[p]["use_muon"] = False
+
+    def _decay(self, group, step):
+        """Multiplicative shrink 1 - decay for this step."""
+        if not self.wd_decaying:
+            return group["lr"] * group["weight_decay"]
+        sched = group["lr"] / group.get("initial_lr", group["lr"])
+        return sched * group["weight_decay"] / (1.0 + step / self.wd_ts)
 
     def enable_distributed_mode(
         self,
@@ -397,7 +411,7 @@ class DistributedMuon(torch.optim.Optimizer):
                     ]
 
                 # apply weight decay
-                p.data.mul_(1 - lr * weight_decay)
+                p.data.mul_(1 - self._decay(group, group.get("step", 0)))
 
                 #  adjust lr and apply update
                 adjusted_lr = adjust_lr_wd_for_muon(
@@ -447,7 +461,7 @@ class DistributedMuon(torch.optim.Optimizer):
                 bias_correction1 = 1 - beta1**step
                 bias_correction2 = 1 - beta2**step
                 scale = bias_correction1 / bias_correction2**0.5
-                p.data.mul_(1 - lr * weight_decay)
+                p.data.mul_(1 - self._decay(group, step))
                 p.data.add_(g, alpha=-lr / scale)
 
 

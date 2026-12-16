@@ -307,8 +307,14 @@ case "$OPT" in
         OPT_FLAGS="--opt ademamix-decaying-wd --beta1 0.9 --beta2 0.999 --delta $DELTA --kappa $KAPPA --gamma_3_factor $GAMMA_3_FACTOR --adema_beta3_warmup $ITERATIONS --adema_alpha_warmup $ITERATIONS --wd_decaying --wd_ts $WD_TS"
         ;;
     d-muon)
-        WEIGHT_DECAY=$(python3 -c "print($OMEGA / ($LR * $ITERATIONS))")
-        OPT_FLAGS="--opt d-muon --beta1 0.8 --beta2 0.999 --momentum 0.95 --nesterov True --muon_ns_steps 5"
+        if [ "$WD_LOGTIME" -eq 1 ]; then
+            # log-time WD (overtrain study): independent, s_t (omega / wd_ts) / (1 + t / wd_ts), as adamw-decaying-wd
+            WEIGHT_DECAY=$(python3 -c "print($OMEGA / $WD_TS)")
+            OPT_FLAGS="--opt d-muon --beta1 0.8 --beta2 0.999 --momentum 0.95 --nesterov True --muon_ns_steps 5 --wd_decaying --wd_ts $WD_TS"
+        else
+            WEIGHT_DECAY=$(python3 -c "print($OMEGA / ($LR * $ITERATIONS))")
+            OPT_FLAGS="--opt d-muon --beta1 0.8 --beta2 0.999 --momentum 0.95 --nesterov True --muon_ns_steps 5"
+        fi
         ;;
     manau)
         WEIGHT_DECAY=$(python3 -c "print($OMEGA / ($LR * $ITERATIONS))")

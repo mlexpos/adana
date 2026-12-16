@@ -143,6 +143,7 @@ def build_optimizer(args, model, group_specs):
             nesterov=args.nesterov, ns_steps=args.muon_ns_steps,
             adamw_betas=(args.beta1, args.beta2), adamw_eps=1e-8,
             weight_decay=args.weight_decay,
+            wd_decaying=args.wd_decaying, wd_ts=args.wd_ts,
         ),
         "manau": lambda: Manau(
             group_specs, lr=args.lr, weight_decay=args.weight_decay,
