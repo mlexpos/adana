@@ -287,6 +287,9 @@ def build_optimizer(args, model, group_specs):
             weight_decay=args.weight_decay, wd_decaying=args.wd_decaying, wd_ts=args.wd_ts, ns_steps=args.muon_ns_steps,
             matched_rms=args.matched_adamw_rms, plain=args.hyb_plain, adam_betas=(args.beta1, args.beta2),
             kernel=args.v3_kernel, mdamp=args.v3_mdamp, cbatch=args.v3_cbatch, k_lz=args.v3_k_lz, lz_eps=args.v3_lz_eps, meas_from=args.v3_meas_from, mom=args.v3_mom, split=args.v3_split, rho_fixed=args.v3_rho_fixed, **slq_kw(),
+            rsched_tstar=(args.slq_rsched_tstar * args.iterations if args.slq_rsched_tstar is not None else None),
+            rsched_kappa=args.slq_rsched_kappa,
+            rsched_measure=args.slq_rsched_measure,
         ),
         # d-muon with its hidden-matrix momentum replaced by DANA momentum set by the F2g rule (src/optim/muon_dana_f2g.py)
         "muon-dana-f2g": lambda: MuonDanaF2G(

@@ -257,6 +257,33 @@ def test_ratio_schedule():
     assert all(torch.isfinite(p).all() for p in params)
 
 
+
+def test_ratio_schedule_v3_hidden():
+    """The hand graft as redefined (scaling game, 17 Dec 2026): hybrid-v3 with --slq_rsched_*, mom = 'hidden', va = 1 and
+    msign_lr = lr.  r(t) = min(1, (t*/t)^kappa) on the msign matrices only, zero long momentum on every other tensor, never a
+    refresh; the non-msign tensors take d-muon's AdamW step at the same rate."""
+    from optim.hybrid_v3 import HybridV3
+    model, names, params = _model(V=11)
+    tstar, kappa, delta, lr = 3.0, 0.75, 8.0, 0.01
+    o = HybridV3([{"params": params, "param_names": names}], lr=lr, msign_lr=lr, delta=delta, plain="adamw", va=1.0,
+                 mom="hidden", rho_fixed=1.0, rsched_tstar=tstar, rsched_kappa=kappa)
+    hid = np.array(o.use_muon, bool)
+    assert hid.any() and (~hid).any()
+    for it in range(10):
+        x = torch.randint(0, 11, (4, 6)); y = (x + 1) % 11
+        o.zero_grad(); model(x, targets=y)["loss"].backward()
+        assert not o.needs_refresh()
+        o.step()
+        t = o.t
+        r = min(1.0, (tstar / t) ** kappa)
+        D = delta / (delta + t)
+        assert np.allclose(o.ratio[hid], r) and np.allclose(o.ratio[~hid], 0.0), (t, o.ratio, r)
+        assert np.allclose(o.A[hid], r / D) and np.allclose(o.A[~hid], 0.0)
+        assert o.r_hid == r and o.r_gain == 0.0          # (the toy vocabulary makes wte an msign matrix, so r_term may be r)
+    assert o.n_refresh == 0
+    assert all(torch.isfinite(p).all() for p in params)
+
+
 if __name__ == "__main__":
     for k, f in list(globals().items()):
         if k.startswith("test_"):

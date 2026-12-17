@@ -267,6 +267,17 @@ class HybridV3(HybridSLQ):
         if self.n_split > 0 and self.eD.sum() > 0:
             self.bnr = 4.0 * max(float(self.eX.sum()), 0.0) / float(self.eD.sum())
             self.mu = float(min(1.0, 64.0 * self.bnr / self.batch_seqs))
+        if self.rsched_tstar is not None:
+            # hand schedule (--slq_rsched_*, the hand graft): r(t) = min(cap, (t*/t)^kappa) on the tensors with the long momentum
+            # (self.mom: with mom = 'hidden' the msign matrices only), no SLQ rule.  With rsched_measure the rule's kernel and budget
+            # are still computed after each refresh and logged as diagnostics; the applied ratio is always the schedule's.
+            if self.rsched_measure and self.q is not None and self.rho is not None:
+                self.N = max(self._kernel(D), 1e-12); self.S = self.s * self.batch_seqs * max(self.teff, 1.0) * self.rho
+            r = self.scheduled_ratio(self.t)
+            tm, gm = self.mom & self.term, self.mom & self.gain
+            self.r_hid = r; self.r_term = r if tm.any() else 0.0; self.r_gain = r if gm.any() else 0.0
+            self.ratio = np.where(self.mom, r, 0.0); self.A = self.ratio / D
+            return
         if self.q is None or self.rho is None:
             self.ratio = np.zeros(L); self.A = np.zeros(L); return
         K = max(self._kernel(D), 1e-12)
