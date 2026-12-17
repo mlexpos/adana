@@ -20,6 +20,7 @@
 #
 # usage: q_study.sh one ARM H B KNOB ETA | list FILE (lines "ARM H B KNOB ETA") | smoke
 #        DRY=1 prints only;  ACCT forces an account;  START=1 starts on bengioy;  TIME= overrides the limit;  ITERS= short run
+#        DEP= sbatch dependency (e.g. afterok:J1:J2)
 set -uo pipefail
 PROJECT=adana_slq_scaling_study
 GPU="--gpus-per-node=h100:1 --cpus-per-task=8 --mem=64G"
@@ -65,6 +66,7 @@ one() {     # ARM H B KNOB ETA
     args=("${common[@]}" "${args[@]}" --wandb_group "$grp" --experiment_name "$nm" ${EXTRA:-} --wandb_project $PROJECT)
     local AC=${ACCT:-${ACCTS[$((N % 2))]}}; N=$((N + 1))
     local SB_ARGS=(-J "$nm" --account=$AC $GPU --time=$TM --export=ALL,ADANA_DIR=$ADANA_DIR,WANDB_PROJECT=$PROJECT)
+    [ -n "${DEP:-}" ] && SB_ARGS+=(--dependency="$DEP")       # e.g. DEP=afterok:123:456 (start only if those jobs exit 0)
     if [ -n "${DRY:-}" ]; then echo "sbatch ${SB_ARGS[*]} $ADANA_DIR/scripts/rorqual_job.sh ${args[*]}"; return; fi
     local id; id=$(sbatch --parsable "${SB_ARGS[@]}" "$ADANA_DIR/scripts/rorqual_job.sh" "${args[@]}" 2> >(grep -v "memory request" >&2)) \
         || { echo "sbatch failed for $nm"; return 1; }
